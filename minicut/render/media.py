@@ -202,11 +202,35 @@ from ..shared.tasks import TASKS
 import bisect, heapq, math, re, shutil, threading, time, subprocess
 
 
-def _proxy_cmd(path, d, enc):
+PROXY_WINDOW = 120.0       # seconds of the file turned into proxy by one background job
+PROXY_PAD = 2.0            # seconds around the part a clip uses that are also built (a little room for trimming)
+PROXY_MIN_GAP = 1.0        # a missing stretch shorter than this is not worth a job (the original file serves it)
+_VINFO = {}
+
+
+def _vinfo(path):
+    """(duration in s, fps) of a video; opened once per file and remembered (opening a long file is not free)."""
+    v = _VINFO.get(path)
+    if v is None:
+        cap = cv2.VideoCapture(safe_path(path))
+        try: fps = cap.get(cv2.CAP_PROP_FPS) or 30.0; n = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        finally: cap.release()
+        v = (n / fps if n > 0 else 0.0, float(fps)); _VINFO[path] = v
+    return v
+
+
+def _mmss(s):
+    s = int(s); return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+
+
+def _proxy_cmd(path, d, enc, S0, E, fps, k0, wlist):
+    """One window of the file: from S0 (a frame time) to E, written as pieces numbered from k0 with its own list file."""
     h = int(CFG.get("proxy_height", PROXY_HEIGHT)); crf = int(CFG.get("proxy_quality", 23))
-    cmd = [FFMPEG, "-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-hwaccel", "auto", "-i", path, "-an", "-vf", "scale=-2:min(%d\\,ih):flags=fast_bilinear" % h]      # Patch 36: GPU decoding when there is one (software otherwise), cheaper scaling
+    cmd = [FFMPEG, "-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-hwaccel", "auto"]
+    if S0 > 0: cmd += ["-ss", "%.6f" % max(0.0, S0 - 0.25 / fps)]          # a quarter frame early: the frame at S0 itself is the first one kept
+    cmd += ["-i", path, "-t", "%.6f" % (E - S0), "-an", "-vf", "scale=-2:min(%d\\,ih):flags=fast_bilinear" % h]
     if enc is None:
-        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", str(crf), "-threads", str(int(CFG.get("proxy_threads", max(1, os.cpu_count() or 4))))]       # Patch 36: ultrafast (every frame is a keyframe anyway) and every core (the process runs at below-normal priority)
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", str(crf), "-threads", str(int(CFG.get("proxy_threads", max(1, (os.cpu_count() or 4) // 2))))]
     else:
         # Settings widely supported across driver versions (no "usage=ultralowlatency": some AMF drivers reject it
         # together with "-quality speed" and fail with "Invalid argument"). No B-frames, since every frame is a keyframe.
@@ -215,82 +239,169 @@ def _proxy_cmd(path, d, enc):
         elif vendor == "qsv": cmd += ["-global_quality", str(crf), "-look_ahead", "0"]
         else: cmd += ["-usage", "transcoding", "-quality", "speed", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf)]
     cmd += ["-g", "1", "-pix_fmt", "yuv420p", "-f", "segment", "-segment_time", "%.3f" % PROXY_CHUNK,
-            "-reset_timestamps", "1", "-segment_format", "mp4", "-segment_list", os.path.join(d, "index.csv"),
+            "-reset_timestamps", "1", "-segment_format", "mp4", "-segment_start_number", str(k0), "-segment_list", wlist,
             "-segment_list_type", "csv", os.path.join(d, "p%05d.mp4")]
     return cmd
 
 
-def _clean_dir(d):
-    for f in os.listdir(d):
-        p = os.path.join(d, f)
-        if os.path.isfile(p):
-            try: os.remove(p)
+def _write_index(d, rows):
+    """index.csv rewritten whole (sorted by time) through a temp file. False when it could not be replaced (a reader has it open on Windows)."""
+    tmp = os.path.join(d, "index.csv.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        for n, s, e in sorted(rows, key=lambda r: r[1]): f.write("%s,%.6f,%.6f\n" % (n, s, e))
+    for _ in range(20):
+        try: os.replace(tmp, os.path.join(d, "index.csv")); return True
+        except OSError: time.sleep(0.05)
+    return False
+
+
+def _merge_window(d, wlist, S0):
+    """The window's finished pieces (its own list file, times counted from its start) go into index.csv at their real times."""
+    new = {}
+    try:
+        with open(wlist, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.endswith("\n"): continue                  # a line still being written
+                p = line.strip().split(",")
+                if len(p) == 3:
+                    try: new[p[0]] = (p[0], float(p[1]) + S0, float(p[2]) + S0)
+                    except ValueError: pass
+    except OSError: return False
+    if not new: return True
+    cur = {r[0]: r for r in proxy_index(d)}; cur.update(new)
+    return _write_index(d, list(cur.values()))
+
+
+def _drop_window(d, k0, span, wlist):
+    """Remove what an earlier or failed run of this window left: its list file, its pieces and their lines in index.csv."""
+    try: os.remove(wlist)
+    except OSError: pass
+    gone = set()
+    try: names = os.listdir(d)
+    except OSError: return
+    for n in names:
+        m = re.match(r"p(\d+)\.mp4$", n)
+        if m and k0 <= int(m.group(1)) < k0 + span:
+            gone.add(n)
+            try: os.remove(os.path.join(d, n))
             except OSError: pass
+    rows = proxy_index(d)
+    if any(r[0] in gone for r in rows): _write_index(d, [r for r in rows if r[0] not in gone])
 
 
-def _first_piece_ok(d):
-    """The first finished piece opens and gives a picture (a GPU encoder that 'worked' but wrote nothing usable fails here)."""
-    idx = proxy_index(d)
-    if not idx: return False
-    cap = cv2.VideoCapture(os.path.join(d, idx[0][0]))
+def _first_piece_ok(d, name):
+    """The window's first finished piece opens and gives a picture (a GPU encoder that 'worked' but wrote nothing usable fails here)."""
+    p = os.path.join(d, name)
+    if not os.path.isfile(p) or not any(r[0] == name for r in proxy_index(d)): return False
+    cap = cv2.VideoCapture(p)
     try:
         ok, fr = cap.read(); return bool(ok) and fr is not None and fr.size > 0
     finally: cap.release()
 
 
-def _run_proxy(path, d, alive, task, enc, dur):
+def _run_proxy(path, d, alive, task, enc, S, S0, E, fps, k0, wlist):
     try:
-        proc = subprocess.Popen(_proxy_cmd(path, d, enc), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                                creationflags=NOWIN | (0x00004000 if os.name == "nt" else 0))
+        proc = subprocess.Popen(_proxy_cmd(path, d, enc, S0, E, fps, k0, wlist), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                                creationflags=NOWIN | (0x00000040 if os.name == "nt" else 0))      # IDLE priority: a long video must never slow the window down
     except Exception as ex:
         print("proxy error:", ex); return "failed"
+    seen = -1
     for line in proc.stdout:
         if not alive():
-            proc.kill(); proc.wait(); return "cancelled"
-        if task is not None and line.startswith("out_time_us="):
-            try:
-                secs = int(line.split("=", 1)[1]) / 1e6
-                task.done = int(secs / PROXY_CHUNK); task.detail = "%d s of %d s%s" % (int(secs), int(dur or 0), "  (GPU)" if enc else "")
-            except ValueError: pass
+            proc.kill(); proc.wait(); _merge_window(d, wlist, S0); return "cancelled"      # pieces that are finished stay usable
+        if line.startswith("out_time_us="):
+            try: secs = int(line.split("=", 1)[1]) / 1e6
+            except ValueError: continue
+            if task is not None: task.done = int(secs / PROXY_CHUNK); task.detail = "%s - %s%s" % (_mmss(S0 + secs), _mmss(E), "  (GPU)" if enc else "")
+            try: sz = os.path.getsize(wlist)
+            except OSError: sz = -1
+            if sz != seen and sz > 0:
+                seen = sz; _merge_window(d, wlist, S0)               # the finished pieces can be used (and drawn) at once
     rc = proc.wait()
-    if not alive(): return "cancelled"
-    if rc == 0 and proxy_index(d) and _first_piece_ok(d): return "done"
+    if not alive(): _merge_window(d, wlist, S0); return "cancelled"
+    merged = _merge_window(d, wlist, S0)
+    if rc == 0 and merged and _first_piece_ok(d, "p%05d.mp4" % k0):
+        try: os.remove(wlist)
+        except OSError: pass
+        return "done"
     err = (proc.stderr.read() or "")[-300:]
     if err: print("proxy ffmpeg (%s):" % (enc[1] if enc else "libx264"), err)
     return "failed"
 
 
-_BAD_HW = set()     # encoder names that failed a real proxy encode this session: skipped from then on (no repeated errors)
+_BAD_PROXY_ENC = set()     # encoder names that failed a real proxy encode this session: skipped from then on (no repeated errors)
 
 
 def reset_bad_hw():
     """Forget which hardware encoders failed, so they are tried again (called by Settings -> Check GPU encoders)."""
-    _BAD_HW.clear()
+    _BAD_PROXY_ENC.clear()
 
 
-def make_proxy(path, d, alive, task=None):
-    """One ffmpeg run turns the whole video into proxy pieces (about 2 s each) and writes the exact timing of every piece
-    to index.csv. The GPU encoder is tried first when Settings allow it, it passed the quick self-test, and it has not
+def make_proxy(path, d, alive, task, S, E):
+    """One ffmpeg run turns the part S..E (seconds of the file) into proxy pieces (about 2 s each); the exact timing of every piece
+    goes into index.csv. The GPU encoder is tried first when Settings allow it, it passed the quick self-test, and it has not
     already failed a real encode this session; if it fails here, the CPU encoder is used and the GPU encoder is skipped
-    for the rest of the session (so later videos do not repeat the same failure). Returns 'done', 'failed' or 'cancelled'."""
-    if os.path.exists(os.path.join(d, "done")): return "done"
-    dur = video_duration(path)
-    if task is not None: task.total = int(math.ceil(dur / PROXY_CHUNK)) if dur else None
+    for the rest of the session. Returns 'done', 'failed' or 'cancelled'."""
+    dur, fps = _vinfo(path)
+    if dur: E = min(E, dur)
+    S0 = math.ceil(S * fps - 1e-3) / fps if S > 0 else 0.0          # the first frame at or after S
+    if E - S0 < 0.5 / fps: return "done"
+    k0 = int(round(S * 10)); span = int((E - S) / 1.5) + 4; wlist = os.path.join(d, "w%d.csv" % k0)
+    if task is not None: task.total = int(math.ceil((E - S0) / PROXY_CHUNK))
     encs = []
     if CFG.get("proxy_hw", "auto") != "cpu":
         try:
             from ..shared.hwaccel import pick_hw_encoder
             e = pick_hw_encoder(False, "auto")
-            if e and e[1] not in _BAD_HW: encs.append(e)
+            if e and e[1] not in _BAD_PROXY_ENC: encs.append(e)
         except Exception as ex: print("proxy gpu check:", ex)
     encs.append(None)
     for enc in encs:
-        _clean_dir(d)                                    # an earlier or failed run: start clean
-        st = _run_proxy(path, d, alive, task, enc, dur)
-        if st == "done": open(os.path.join(d, "done"), "w").close(); return "done"
+        _drop_window(d, k0, span, wlist)                 # an earlier or failed run of this window: start clean
+        st = _run_proxy(path, d, alive, task, enc, S, S0, E, fps, k0, wlist)
+        if st == "done": return "done"
         if st == "cancelled": return "cancelled"
-        if enc is not None: _BAD_HW.add(enc[1])
+        if enc is not None: _BAD_PROXY_ENC.add(enc[1])
     return "failed"
+
+
+def proxy_jobs(path, items):
+    """The windows still to build for one file. items = [(lo, hi, dist, ref)] per clip: the part of the file the clip uses, how far the clip
+    is from the playhead on the timeline, and the file time shown at the playhead. Only what the timeline uses, minus what is already built,
+    cut into windows; the windows nearest the playhead (and ahead of it) come first. Returns [(priority, path, start, end)]."""
+    dur, fps = _vinfo(path)
+    rng = []
+    for lo, hi, dist, ref in items:
+        lo = max(0.0, lo - PROXY_PAD); hi += PROXY_PAD
+        if dur: hi = min(hi, dur)
+        if hi > lo: rng.append([lo, hi])
+    rng.sort(); merged = []
+    for lo, hi in rng:
+        if merged and lo <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], hi)
+        else: merged.append([lo, hi])
+    runs = sorted(proxy_runs(path)); gaps = []
+    for lo, hi in merged:
+        cur = lo
+        for ra, rb in runs:
+            if rb <= cur: continue
+            if ra >= hi: break
+            if ra - cur >= PROXY_MIN_GAP: gaps.append((cur, ra))
+            cur = max(cur, rb)
+            if cur >= hi: break
+        if hi - cur >= PROXY_MIN_GAP: gaps.append((cur, hi))
+    out = []
+    for gs, ge in gaps:
+        s = gs
+        while ge - s >= PROXY_MIN_GAP:
+            e = min(ge, s + PROXY_WINDOW)
+            if ge - e < PROXY_MIN_GAP: e = ge                # no sliver left behind
+            mid = (s + e) / 2.0; best = None
+            for lo, hi, dist, ref in items:
+                if hi + PROXY_PAD < s or lo - PROXY_PAD > e: continue
+                pr = dist + (mid - ref if mid >= ref else (ref - mid) * 2.0)
+                if best is None or pr < best: best = pr
+            out.append((best if best is not None else 1e9, path, math.floor(s * 1000) / 1000.0, math.ceil(e * 1000) / 1000.0)); s = e      # a start is never rounded up: that would skip a frame
+    return out
 
 
 def proxy_cleanup(budget, keep):
@@ -314,24 +425,32 @@ def proxy_cleanup(budget, keep):
 
 
 class ProxyManager:
-    """Builds the proxies in one background thread. The video nearest the playhead is built first (priority).
+    """Builds the proxies in one background thread, one window (about two minutes of the file) at a time. plan() is given the windows the
+    timeline needs (see proxy_jobs) and replaces the waiting list each time, so the windows nearest the playhead are always next.
     reset() cancels everything (settings changed, cache cleared). The folder is kept under the disk budget."""
     def __init__(self):
-        self.gen = 0; self.state = {}; self.lock = threading.Lock(); self.cv = threading.Condition(self.lock)
-        self.heap = []; self.seq = 0; self.thread = None; self.pool = None
-    def want(self, path, prio=0.0):
-        d = proxy_dir(path)
+        self.gen = 0; self.state = {}; self.fails = {}; self.running = None; self.lock = threading.Lock(); self.cv = threading.Condition(self.lock)
+        self.heap = []; self.seq = 0; self.thread = None; self.pool = None; self._clean_t = 0.0
+    def plan(self, jobs):
+        todo = []
+        for prio, path, S, E in jobs:
+            try: todo.append((prio, path, proxy_dir(path), S, E))
+            except Exception: continue
+        now = time.monotonic()
         with self.lock:
-            st = self.state.get(d)
-            if st is not None:
-                status, when = st
-                if status in ("queued", "running"): return
-                if status == "done" and proxy_pieces(path): return
-                if time.monotonic() - when < PROXY_RETRY_AFTER: return
-            self.state[d] = ("queued", time.monotonic()); self.seq += 1
-            heapq.heappush(self.heap, (prio, self.seq, path, d, self.gen)); self.cv.notify()
-            if self.thread is None:
-                self.thread = threading.Thread(target=self._loop, daemon=True, name="proxy-builder"); self.thread.start()
+            self.state = {k: v for k, v in self.state.items() if v[0] != "queued"}; self.heap = []; run = self.running
+            for prio, path, d, S, E in todo:
+                key = (d, S, E); st = self.state.get(key)
+                if run is not None and run[0] == d and S < run[2] and E > run[1]: continue      # the running window covers it (the plan is redone as it goes)
+                if st is not None and st[0] in ("running", "done"): continue
+                if self.fails.get(key, 0) >= 3: continue
+                if st is not None and st[0] == "failed" and now - st[1] < PROXY_RETRY_AFTER: continue
+                self.state[key] = ("queued", now); self.seq += 1
+                heapq.heappush(self.heap, (prio, self.seq, path, d, self.gen, S, E))
+            if self.heap:
+                self.cv.notify()
+                if self.thread is None:
+                    self.thread = threading.Thread(target=self._loop, daemon=True, name="proxy-builder"); self.thread.start()
     def _keep(self, d):
         keep = {d}
         try:
@@ -343,22 +462,26 @@ class ProxyManager:
         while True:
             with self.lock:
                 while not self.heap: self.cv.wait()
-                prio, _, path, d, g = heapq.heappop(self.heap)
+                prio, _, path, d, g, S, E = heapq.heappop(self.heap)
                 if g != self.gen: continue
-                self.state[d] = ("running", time.monotonic())
-            status = "failed"; task = TASKS.start("proxy", "Proxy  " + os.path.basename(path))
-            try: status = make_proxy(path, d, lambda: g == self.gen, task)
+                key = (d, S, E); self.state[key] = ("running", time.monotonic()); self.running = key
+            status = "failed"; task = TASKS.start("proxy", "Proxy  %s  %s - %s" % (os.path.basename(path), _mmss(S), _mmss(E)))
+            try: status = make_proxy(path, d, lambda: g == self.gen, task, S, E)
             except Exception as ex: print("proxy error:", ex)
             finally: task.finish()
-            try: proxy_cleanup(float(CFG.get("proxy_budget_gb", 40)) * 1e9, self._keep(d))
-            except Exception as ex: print("proxy cleanup:", ex)
+            if time.monotonic() - self._clean_t > 60:
+                self._clean_t = time.monotonic()
+                try: proxy_cleanup(float(CFG.get("proxy_budget_gb", 40)) * 1e9, self._keep(d))
+                except Exception as ex: print("proxy cleanup:", ex)
             with self.lock:
-                if g == self.gen: self.state[d] = (status, time.monotonic())
+                self.running = None
+                if g == self.gen:
+                    self.state[key] = (status, time.monotonic())
+                    if status == "failed": self.fails[key] = self.fails.get(key, 0) + 1
     def reset(self):
-        with self.lock: self.gen += 1; self.state.clear(); self.heap = []
+        with self.lock: self.gen += 1; self.state.clear(); self.fails.clear(); self.heap = []
 
 
-PROXY = ProxyManager()
 PROXY = ProxyManager()
 
 
@@ -889,20 +1012,27 @@ class MediaPool:
         self._evict()
         if not self.use_proxy: v = VideoSource(p)
         else:
-            PROXY.pool = self; PROXY.want(p)
+            PROXY.pool = self
             v = VideoSource(p, use_proxy=True)
         if self.export: v.cache_limit = 2; v.raw_keep = 2
         return v
     def prepare(self, clips, t=0.0):
-        """Queue the proxies of every video in the project (also inside compound clips); the ones nearest the playhead first."""
+        """Queue the proxy of the part of each video that the timeline really uses (also inside compound clips), not the whole file;
+        the parts nearest the playhead first. Called twice a second by the timeline."""
         if not self.use_proxy: return
-        best = {}
+        PROXY.pool = self; need = {}
         for c, off in proxy_sources(clips):
-            if c.get("kind") == "video" and c.get("path"):
-                s = c["start"] + off; e = s + c["dur"]
-                d = 0.0 if s <= t <= e else min(abs(s - t), abs(e - t))
-                best[c["path"]] = min(best.get(c["path"], 1e18), d)
-        for p, d in best.items(): PROXY.want(p, d)
+            if c.get("kind") != "video" or not c.get("path"): continue
+            s = c["start"] + off; e = s + c["dur"]
+            try: a = src_time(c, 0.0); b = src_time(c, c["dur"]); ref = src_time(c, min(max(t - s, 0.0), c["dur"]))
+            except Exception: a = c.get("inp", 0.0); b = a + c["dur"]; ref = a
+            dist = 0.0 if s <= t <= e else min(abs(s - t), abs(e - t))
+            need.setdefault(c["path"], []).append((min(a, b), max(a, b), dist, ref))
+        jobs = []
+        for p, items in need.items():
+            try: jobs += proxy_jobs(p, items)
+            except Exception as ex: print("proxy plan:", ex)
+        PROXY.plan(jobs)
     def reset(self):
         """Cancel the proxy jobs, close every open file and forget the sources (call with the render lock held)."""
         PROXY.reset()
