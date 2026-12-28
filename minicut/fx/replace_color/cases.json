@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"source_color": "#00ff00", "dest_color": "#ff33aa", "tolerance": 35, "softness": 20},
+    {"source_color": "#e09070", "dest_color": "#4080ff", "tolerance": 25, "softness": 0}
+  ]
+}

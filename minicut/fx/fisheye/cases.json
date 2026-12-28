@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 100, "fit": false},
+    {"amount": 140, "fit": true}
+  ]
+}

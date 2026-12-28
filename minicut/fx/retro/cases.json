@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"fade": 60, "lift": 50, "warmth": -40, "soft": 0, "bleed": 0},
+    {"fade": 30, "lift": 20, "warmth": 60, "soft": 40, "bleed": 45}
+  ]
+}

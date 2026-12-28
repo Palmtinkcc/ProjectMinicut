@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"hue": 0, "cycle": 0, "saturation": 0},
+    {"hue": -120, "cycle": 90, "saturation": 35}
+  ]
+}

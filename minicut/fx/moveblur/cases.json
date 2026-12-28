@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"length": 90, "angle": 35, "period": 2.0, "turn": 90},
+    {"length": 0}
+  ]
+}

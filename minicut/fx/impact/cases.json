@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"strength": 80, "rate": 2.2, "decay": 4, "tilt": 5, "zoom": 15, "seed": 3},
+    {"strength": 0, "tilt": 0, "zoom": 0}
+  ]
+}

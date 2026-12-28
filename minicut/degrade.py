@@ -59,6 +59,8 @@ class Degrade:
     def _to_cpu(self, why):
         try: ok = bool(self.ram_ok())
         except Exception: ok = False
+        try: from .render import gpupolicy; gpupolicy.critical("video memory ran out: %s" % (why,))
+        except Exception: pass
         if ok:
             self.hub.report(SOURCE, MESSAGE, severity=_errors.MAJOR, fix="drawing moved to the CPU (there is enough free RAM); it stays there until MiniCut is restarted")
             try: self.cpu_fallback()

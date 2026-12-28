@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"spacing": 8, "thickness": 35, "intensity": 80, "roll": 3.0},
+    {"intensity": 0}
+  ]
+}

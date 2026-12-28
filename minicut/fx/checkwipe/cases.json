@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"progress": 60, "size": 32, "sweep": false},
+    {"progress": 0},
+    {"progress": 100, "reverse": true}
+  ]
+}

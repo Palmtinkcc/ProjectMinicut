@@ -70,7 +70,7 @@ class RigDoc:
         tol = 0.5 / max(1, self.rig["cfg"].get("fps", 30))
         for k in tr:
             if abs(k["t"] - t) < tol: k["v"] = float(v); return k
-        k = {"t": float(t), "v": float(v), "e": [0, 0, 1, 1]}; tr.append(k); tr.sort(key=lambda k: k["t"]); return k
+        k = {"t": float(t), "v": float(v), "e": [0.42, 0, 0.58, 1]}; tr.append(k); tr.sort(key=lambda k: k["t"]); return k
     def drop_key(self, bid, ch, k, part=False):
         a = self.anim; trs = (a["ptracks"] if part else a["tracks"]); tr = trs.get(bid, {}).get(ch)
         if tr:
@@ -93,7 +93,10 @@ TOOLS = [("mesh", "Auto mesh", "Auto mesh: click a picture to cut it into triang
          ("solo", "Solo", "Solo: show only the selected picture"),
          ("lasso", "Lasso", "Lasso: draw around vertices of the selected picture, then give them to the selected bone (weights)."),
          ("physic", "Physic", "Physic: make the selected bone swing like hair / a tail (springs + gravity). Press play to see it."),
-         ("weight", "Weight paint", "Weight paint: select a bone, then paint on its picture — red = this bone fully moves it, blue = not at all. Shift (or the Subtract switch) erases.   [ ] = brush size")]
+         ("weight", "Weight paint", "Weight paint: select a bone, then paint on its picture — red = this bone fully moves it, blue = not at all. Shift (or the Subtract switch) erases.   [ ] = brush size"),
+         ("vsub", "Add points", "Add points: drag to subdivide the mesh under the brush.   [ ] = brush size"),
+         ("vclear", "Clear polygon", "Clear polygon: drag to remove the mesh under the brush.   [ ] = brush size"),
+         ("cut", "Cut", "Cut: draw a loop around a piece of the picture — the inside becomes a new picture on top, bound to the same bone, and is removed from this one. Click points, Enter (or double-click) to cut, Esc to cancel.")]
 
 
 def tool_icon(kind, size=34, col="#e8e8ee"):
@@ -206,7 +209,7 @@ class _CanvasBase:
     def __init__(self, page):
         super().__init__(); self.page = page; self.doc = page.doc; self.changed = _Sig(); self.selected = _Sig(); self.setMouseTracking(True); self.setAcceptDrops(True); self.setFocusPolicy(Qt.StrongFocus)
         self.z = 0.5; self.pan = QPointF(0, 0); self.sel = None; self.msel = []; self.last_part = None; self.wbone = None; self.sel_verts = set(); self.tool = "select"; self.solo = False
-        self.drag = None; self._space = False; self.line_pts = []; self.lasso = []; self.cur = QPointF(); self.link_to = None; self.box = None; self.brush_pos = None
+        self.drag = None; self._space = False; self.line_pts = []; self.lasso = []; self.cur = QPointF(); self.link_to = None; self.box = None; self.brush_pos = None; self.pencil_last = None; self.cut_pts = []
         self._pm = None; self._pm_key = None; self.setMinimumSize(320, 240); self._chk = None; self.cards = []; self._fitted = False; self._memo = {}; self._ph_memo = None
         self.zbox = []
         for txt, tip, f in (("+", "Zoom in", lambda: self.zoom_by(1.25)), ("=", "Fit the page to the window", self.fit), ("−", "Zoom out", lambda: self.zoom_by(1 / 1.25))):
@@ -321,8 +324,13 @@ class _CanvasBase:
             if k == "part":
                 pt = B.get(r["parts"], i)
                 if pt is not None and cfg.get("show_parts", True): self._draw_part_box(p, pt, pose, rest, main=(self.sel == ("part", i)))
-        cp = self.cur_part(); show_dots = self.tool in ("mesh", "vadd", "vdel", "vedit", "lasso", "line", "weight")
+        cp = self.cur_part(); show_dots = self.tool in ("mesh", "vadd", "vdel", "vedit", "vsub", "vclear", "lasso", "line", "weight")
         if cp is not None and cp.get("mesh") and (show_dots or self.heat_on()): self._draw_mesh(p, cp, pose, rest, show_dots)
+        if self.page.fill_preview is not None and cp is not None:
+            S = [self.w2s(float(x), float(y)) for x, y in B.vertex_world_rest(cp, self.page.fill_preview)]
+            p.setPen(QPen(QColor(34, 211, 238, 110), 1)); p.setBrush(QColor(34, 211, 238, 30))
+            for a, b, c in self.page.fill_preview["t"]:
+                if a < len(S) and b < len(S) and c < len(S): p.drawPolygon(QPolygonF([S[a], S[b], S[c]]))
         self._draw_links(p, pose); self._draw_bones(p, pose); self._draw_tool_state(p, pose)
         p.setPen(QColor("#a9a9b6")); p.setFont(_font(11)); tip = next(t[2] for t in TOOLS if t[0] == self.tool)
         if self.mode() == "animate" and self.tool == "select": tip = "Animate: drag a bone tip to rotate it, drag the pivot to move it — keyframes are made at the playhead. Hold Ctrl to place the bone without moving the picture."
@@ -361,7 +369,10 @@ class _CanvasBase:
             for a, b, c in m["t"]:
                 col = heat((w[a] + w[b] + w[c]) / 3.0); col.setAlpha(150); p.setBrush(col); p.drawPolygon(QPolygonF([S[a], S[b], S[c]]))
         p.setPen(QPen(QColor(20, 20, 40, 110), 1)); p.setBrush(Qt.NoBrush); lines = []
-        for a, b, c in m["t"]: lines += [QLineF(S[a], S[b]), QLineF(S[b], S[c]), QLineF(S[c], S[a])]
+        for a, b in (m.get("e") or []):
+            if a < len(S) and b < len(S): lines.append(QLineF(S[a], S[b]))
+        if not lines:
+            for a, b, c in m["t"]: lines += [QLineF(S[a], S[b]), QLineF(S[b], S[c]), QLineF(S[c], S[a])]
         p.drawLines(lines)
         if dots:
             p.setPen(Qt.NoPen)
@@ -413,10 +424,18 @@ class _CanvasBase:
             p.setBrush(QColor("#fbbf24"))
             for q in pts: p.drawEllipse(q, 5.0, 5.0)
         if self.lasso: p.setPen(QPen(QColor("#fbbf24"), 1.6, Qt.DashLine)); p.setBrush(QColor(251, 191, 36, 40)); p.drawPolygon(QPolygonF(self.lasso))
+        if self.cut_pts:
+            p.setPen(QPen(QColor("#22d3ee"), 2)); p.setBrush(QColor(34, 211, 238, 40))
+            poly = QPolygonF(self.cut_pts + ([self.cur] if not self._over_card(self.cur) else []))
+            p.drawPolygon(poly); p.setBrush(QColor("#22d3ee"))
+            for q in self.cut_pts: p.drawEllipse(q, 4.0, 4.0)
         if self.box: p.setPen(QPen(QColor("#2f6bff"), 1.2)); p.setBrush(QColor(47, 107, 255, 40)); p.drawRect(self.box)
         if self.tool == "weight" and self.brush_pos is not None and not self._over_card(self.brush_pos):
             rr = float(self.page.brush_r); sub = bool(self.page.brush_sub or (QApplication.keyboardModifiers() & Qt.ShiftModifier))
             p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor("#ff6b6b") if sub else QColor("#ffffff"), 1.6)); p.drawEllipse(self.brush_pos, rr, rr); p.setPen(QPen(QColor(0, 0, 0, 120), 1)); p.drawEllipse(self.brush_pos, rr + 1.5, rr + 1.5)
+        if self.tool in ("vsub", "vclear") and self.brush_pos is not None and not self._over_card(self.brush_pos):
+            rr = float(self.page.brush_r)
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor("#ffffff" if self.tool == "vsub" else "#ff6b6b"), 1.6)); p.drawEllipse(self.brush_pos, rr, rr)
     # ---- hit tests
     def hit(self, pos, parts=True):
         pose, rest = self.pose_now(); chosen = set(self.msel)
@@ -459,11 +478,39 @@ class _CanvasBase:
         u, v = int(lx + img.shape[1] / 2), int(ly + img.shape[0] / 2)
         return 0 <= u < img.shape[1] and 0 <= v < img.shape[0] and img[v, u, 3] > 12
     def vertex_at(self, pos, pt):
-        pose, rest = self.pose_now(); S = self._mesh_screen(pt, pose, rest); best = None; bd = 9.0
+        pose, rest = self.pose_now(); S = self._mesh_screen(pt, pose, rest); best = None; bd = float(getattr(self.page, "sel_range", 9.0))
         for i, s in enumerate(S):
             d = math.hypot(pos.x() - s.x(), pos.y() - s.y())
             if d < bd: bd = d; best = i
         return best
+    def edge_at(self, pos, pt):
+        pose, rest = self.pose_now(); S = self._mesh_screen(pt, pose, rest); m = pt["mesh"]
+        best = None; bd = float(getattr(self.page, "sel_range", 9.0))
+        for a, b in (m.get("e") or B._edges_of(m.get("t") or [])):
+            if a >= len(S) or b >= len(S): continue
+            d = self._seg_dist(pos, S[a], S[b])
+            if d < bd: bd = d; best = (a, b)
+        return best
+    def _delete_edge(self, cp, a, b):
+        old = copy.deepcopy(cp["mesh"]); self.doc.checkpoint(); B.delete_edge(self.rig, cp, a, b)
+        if not self._mesh_ok(cp["mesh"]): cp["mesh"] = old; self.page.toast("Could not delete that edge — undone")
+        else: self.doc.touch(); self.changed.emit(); self.update()
+    def _mbrush_apply(self, pos):
+        cp = self.cur_part()
+        if cp is None or not cp.get("mesh"): return
+        pose, rest = self.pose_now(); S = self._mesh_screen(cp, pose, rest); rr = float(self.page.brush_r); m = cp["mesh"]
+        if self.tool == "vsub":
+            edges = set()
+            for a, b in (m.get("e") or B._edges_of(m.get("t") or [])):
+                if a < len(S) and b < len(S) and self._seg_dist(pos, S[a], S[b]) <= rr: edges.add((min(a, b), max(a, b)))
+            if edges: B.subdivide_edges(self.rig, cp, list(edges))
+        else:
+            tris = []
+            for i, (a, b, c) in enumerate(m["t"]):
+                cx = (S[a].x() + S[b].x() + S[c].x()) / 3.0; cy = (S[a].y() + S[b].y() + S[c].y()) / 3.0
+                if math.hypot(pos.x() - cx, pos.y() - cy) <= rr: tris.append(i)
+            if tris: B.remove_triangles(self.rig, cp, tris)
+        self.changed.emit(); self.update()
     def items_in_box(self, rect):
         """Pictures and bones touched by a screen rectangle."""
         pose, rest = self.pose_now(); out = []
@@ -615,6 +662,17 @@ class _CanvasBase:
         if self.page.line_weight:
             self.page.ensure_mesh(part, quiet=True); B.auto_weights(r, part, set(ids) | {b["id"] for b in r["bones"] if b.get("owner") == part["id"]}, self.page.sharp)
         self._bone_added(part); self.doc.touch(); self.select("bone", ids[0]); self.changed.emit(); self.update()
+    def finish_cut(self):
+        pts = list(self.cut_pts); self.cut_pts = []
+        cp = self.cur_part()
+        if cp is None or len(pts) < 3: self.update(); return
+        pose, rest = self.pose_now(); M = B.inv(B.part_matrix(cp, rest, rest)); iw, ih = B.part_image_size(self.rig, cp)
+        img_pts = []
+        for q in pts:
+            wx, wy = self.s2w(q); lx, ly = B.apply_pt(M, wx, wy); img_pts.append((lx + iw / 2.0, ly + ih / 2.0))
+        self.doc.checkpoint(); np_ = B.cut_part(self.rig, cp, img_pts)
+        if np_ is None: self.page.toast("Could not cut there"); return
+        self.doc.touch(); self.changed.emit(); self.page.rebuild_tree(); self.page.layers.build(); self.select("part", np_["id"]); self.update(); self.page.toast("Cut into a new picture")
     def paint_at(self, pos, erase):
         cp = self.cur_part(); b = B.get(self.rig["bones"], self.wbone) if self.wbone else None
         if cp is None or b is None: return
@@ -638,7 +696,7 @@ class _CanvasBase:
         idx = set(idx)
         if not idx: return False
         if len(cp["mesh"]["uv"]) - len(idx) < 4: self.page.toast("A mesh needs at least 4 points"); return False
-        old = copy.deepcopy(cp["mesh"]); self.doc.checkpoint(); B.mesh_del_vertices(self.rig, cp, idx); self.sel_verts = set()
+        old = copy.deepcopy(cp["mesh"]); self.doc.checkpoint(); B.mesh_del_vertices(self.rig, cp, idx); self.sel_verts = set(); self.pencil_last = None
         if not self._mesh_ok(cp["mesh"]): cp["mesh"] = old; self.page.toast("Could not join the rest into triangles — nothing deleted")
         self.doc.touch(); self.doc.dirty = True; self.page.update_title(); self.changed.emit(); self.page.verts_changed(); self.update(); return True
     def delete_selected_verts(self):
@@ -669,10 +727,11 @@ class _CanvasBase:
             if i is None:
                 pose, rest = self.pose_now(); lx, ly = B.apply_pt(B.inv(B.part_matrix(cp, rest, rest)), wp[0], wp[1]); iw, ih = B.part_image_size(r, cp); gx, gy = iw * 0.03 + 3, ih * 0.03 + 3
                 if abs(lx) > iw / 2.0 + gx or abs(ly) > ih / 2.0 + gy: self.page.toast("Click on the picture to add a point"); return
-                old = copy.deepcopy(cp["mesh"]); self.doc.checkpoint(); B.mesh_add_vertex(r, cp, lx, ly)
-                if not self._mesh_ok(cp["mesh"]): cp["mesh"] = old; self.page.toast("Could not add a point there"); return
+                old = copy.deepcopy(cp["mesh"]); self.doc.checkpoint(); B.mesh_add_vertex(r, cp, lx, ly, links=([self.pencil_last] if self.pencil_last is not None else None))
+                if not self._mesh_ok(cp["mesh"]): cp["mesh"] = old; self.pencil_last = None; self.page.toast("Could not add a point there"); return
                 i = len(cp["mesh"]["uv"]) - 1
-            else: self.doc.checkpoint()                                              # moving a point that is already there
+                self.pencil_last = i
+            else: self.doc.checkpoint(); self.pencil_last = i                         # moving a point that is already there
             self.sel_verts = {i}
         self.page.verts_changed(); m = cp["mesh"]; old = copy.deepcopy(m)
         if tool == "vedit": self.doc.checkpoint()
@@ -691,6 +750,11 @@ class _CanvasBase:
                     if i is not None: self.doc.checkpoint(); B.mesh_del_vertices(r, cp, {i}); self.doc.touch(); self.changed.emit(); self.update()
             elif tool == "line" and self.line_pts: self.line_pts.pop(); self.update()
             return
+        if e.button() == Qt.LeftButton and (mods & Qt.AltModifier) and tool in ("mesh", "vadd", "vdel", "vedit"):
+            cp = self.cur_part()
+            if cp is not None and cp.get("mesh"):
+                e_ = self.edge_at(pos, cp)
+                if e_ is not None: self._delete_edge(cp, e_[0], e_[1]); return
         if e.button() != Qt.LeftButton: return
         if tool == "bone":
             cp = self.cur_part()
@@ -704,9 +768,17 @@ class _CanvasBase:
             if self.cur_part() is None: self.page.toast("Select a picture first — the bones belong to it"); return
             if e.type() == QEvent.MouseButtonDblClick and self.line_pts: self.finish_line(); return
             self.line_pts.append(wp); self.update(); return
+        if tool == "cut":
+            if self.cur_part() is None: self.page.toast("Select a picture first"); return
+            if e.type() == QEvent.MouseButtonDblClick and self.cut_pts: self.finish_cut(); return
+            self.cut_pts.append(pos); self.update(); return
         if tool == "weight":
             if self.cur_part() is None or not self.wbone: self.page.toast("Select a bone first (Select tool) — then paint its weights"); return
             self.doc.checkpoint(); self.drag = {"mode": "paint", "erase": bool(self.page.brush_sub or (mods & Qt.ShiftModifier))}; self.paint_at(pos, self.drag["erase"]); return
+        if tool in ("vsub", "vclear"):
+            cp = self.cur_part()
+            if cp is None or not cp.get("mesh"): self.page.toast("Select a picture with a mesh"); return
+            self.doc.checkpoint(); self.brush_pos = pos; self.drag = {"mode": "mbrush"}; self._mbrush_apply(pos); return
         if tool in ("vadd", "vdel", "vedit"): self._vertex_press(pos, wp, mods); return
         if tool == "lasso":
             if self.cur_part() is None: self.page.toast("Select a picture first"); return
@@ -766,12 +838,13 @@ class _CanvasBase:
             self.brush_pos = pos
             if self.tool in ("line", "weight"): self.update()
             h = self.hit(pos) if (not self._space and self.tool in ("select", "link", "physic") and not self._over_card(pos)) else None
-            self.setCursor(Qt.OpenHandCursor if self._space else Qt.BlankCursor if self.tool == "weight" else Qt.CrossCursor if self.tool in ("bone", "line", "lasso", "mesh", "vadd", "vdel", "vedit") else (Qt.PointingHandCursor if h else Qt.ArrowCursor)); return
+            self.setCursor(Qt.OpenHandCursor if self._space else Qt.BlankCursor if self.tool == "weight" else Qt.CrossCursor if self.tool in ("bone", "line", "lasso", "cut", "mesh", "vadd", "vdel", "vedit", "vsub", "vclear") else (Qt.PointingHandCursor if h else Qt.ArrowCursor)); return
         if d["mode"] == "pan": self.pan = QPointF(d["pan0"].x() + pos.x() - d["p0"].x(), d["pan0"].y() + pos.y() - d["p0"].y()); self.update(); return
         wp = self.s2w(pos); r = self.rig
         if d["mode"] == "newbone": d["tail"] = wp; self.update(); return
         if d["mode"] == "lasso": self.lasso.append(pos); self.update(); return
         if d["mode"] == "paint": self.brush_pos = pos; self.paint_at(pos, d["erase"]); return
+        if d["mode"] == "mbrush": self.brush_pos = pos; self._mbrush_apply(pos); return
         if d["mode"] == "box":
             if not d["moved"] and math.hypot(pos.x() - d["p0"].x(), pos.y() - d["p0"].y()) < 4: return
             d["moved"] = True; self.box = QRectF(d["p0"], pos).normalized(); self.update(); return
@@ -857,6 +930,7 @@ class _CanvasBase:
                 self.page.verts_changed()
             self.update(); return
         if d["mode"] == "paint": self.doc.touch(); self.changed.emit(); self.update(); return
+        if d["mode"] == "mbrush": self.brush_pos = None; self.doc.touch(); self.changed.emit(); self.update(); return
         if d["mode"] == "link":
             h = self.hit(pos, parts=False); tgt = h[1] if h else None
             if tgt != d["src"][1]: self.doc.checkpoint(); self.link(d["src"], tgt, d.get("src_end", "head"), self.end_at(pos, tgt) if tgt else "tail"); self.doc.touch(); self.changed.emit(); self.page.toast("Unlinked" if tgt is None else "Linked")
@@ -888,8 +962,10 @@ class _CanvasBase:
         k = e.key()
         if k == Qt.Key_Space and not e.isAutoRepeat(): self._space = True; self.setCursor(Qt.OpenHandCursor); return
         if k == Qt.Key_Control: self.update()
-        elif k in (Qt.Key_Return, Qt.Key_Enter) and self.tool == "line": self.finish_line()
-        elif k == Qt.Key_Escape: self.line_pts = []; self.lasso = []; self.sel_verts = set(); self.page.verts_changed(); self.update()
+        elif k in (Qt.Key_Return, Qt.Key_Enter):
+            if self.tool == "line": self.finish_line()
+            elif self.tool == "cut": self.finish_cut()
+        elif k == Qt.Key_Escape: self.line_pts = []; self.lasso = []; self.cut_pts = []; self.sel_verts = set(); self.pencil_last = None; self.page.fill_preview = None; self.page.verts_changed(); self.update()
         elif k in (Qt.Key_Plus, Qt.Key_Equal): self.zoom_by(1.25)
         elif k == Qt.Key_Minus: self.zoom_by(1 / 1.25)
         elif k == Qt.Key_BracketLeft: self.page.set_brush(self.page.brush_r * 0.85)
@@ -1434,6 +1510,52 @@ class Bone2DConfigDialog(AnimatedDialog):
 
 
 # ───────────────────────── the page (the Bone2D mode) ─────────────────────────
+class AutoMeshDialog(AnimatedDialog):
+    """Live2D-style auto mesh parameters + presets."""
+    INT_FIELDS = ("min_boundary_pts", "alpha")
+    def __init__(self, page):
+        super().__init__(page.app, "Auto mesh", 480); self.page = page
+        cp = page.canvas.cur_part(); iw, ih = B.part_image_size(page.rig, cp) if cp else (0, 0)
+        self._iw, self._ih = iw, ih
+        self.params = dict(getattr(page, "mesh_params", None) or (B.preset_to_params("Standard", ih, iw) if iw else {}))
+        self.sec = Section("Mesh parameters", "tune"); self.body.addWidget(self.sec)
+        def row(txt, *ws):
+            r = QHBoxLayout(); r.setSpacing(8); l = label(txt, True, 12); l.setFixedWidth(210); r.addWidget(l)
+            for w in ws: r.addWidget(w, 1)
+            self.sec.body.addLayout(r)
+        self.f = {}
+        def num(key, lo, hi, dec, suf, step): self.f[key] = NumberField(self.params.get(key, lo), lo, hi, dec, suf, "", step); return self.f[key]
+        row("Dot interval (outside)", num("dot_outer", 0, 2000, 1, " px", 1.0))
+        row("Dot interval (inside)", num("dot_inner", 0, 2000, 1, " px", 1.0))
+        row("Boundary margin (outside)", num("margin_outer", 0, 500, 1, " px", 0.5))
+        row("Boundary margin (inside)", num("margin_inner", 0, 500, 1, " px", 0.5))
+        row("Minimum margin of boundary", num("min_margin", 0, 500, 1, " px", 0.5))
+        row("Minimum boundary points", num("min_boundary_pts", 0, 20000, 0, "", 1.0))
+        row("Alpha threshold", num("alpha", 0, 255, 0, "", 1.0))
+        names = list(B.MESH_PRESETS.keys()) + list((page.app.settings.d.get("mesh_presets") or {}).keys())
+        self.preset = Dropdown([(n, n) for n in names]); self.preset.changed.connect(self._pick_preset)
+        rr = QHBoxLayout(); rr.setSpacing(8); rr.addWidget(label("Preset", True, 12)); rr.addWidget(self.preset, 1); self.sec.body.addLayout(rr)
+        h = label("0 = automatic (scales with the picture). Dot interval inside follows the outside when it is 0.", True, 11); h.setWordWrap(True); self.sec.body.addWidget(h)
+        r = QHBoxLayout(); r.addWidget(Btn("Save preset", "save", "soft", "Keep these values as a preset", self._save_preset, h=28)); r.addStretch()
+        c = QPushButton("Cancel"); c.clicked.connect(self.reject); ok = QPushButton("Generate"); ok.setObjectName("Accent"); ok.clicked.connect(self._accept); r.addWidget(c); r.addWidget(ok); self.body.addLayout(r)
+    def _collect(self):
+        return {k: (int(w.value()) if k in self.INT_FIELDS else float(w.value())) for k, w in self.f.items()}
+    def _pick_preset(self, *_):
+        name = self.preset.currentData()
+        pr = (self.page.app.settings.d.get("mesh_presets") or {}).get(name) if name not in B.MESH_PRESETS else None
+        if pr is None: pr = B.preset_to_params(name, self._ih, self._iw)
+        for k, w in self.f.items(): w.setValue(pr.get(k, w.value()))
+    def _save_preset(self):
+        name, ok = QInputDialog.getText(self, "Save preset", "Name:"); name = (name or "").strip()
+        if not ok or not name: return
+        S = self.page.app.settings
+        if not isinstance(S.d.get("mesh_presets"), dict): S["mesh_presets"] = {}
+        S["mesh_presets"][name] = self._collect(); S.save()
+        self.preset.blockSignals(True); self.preset.addItem(name, name); self.preset.setCurrentIndex(self.preset.count() - 1); self.preset.blockSignals(False)
+    def _accept(self):
+        self.params = self._collect(); self.accept()
+
+
 class Bone2DPage(SyncMixin, QWidget):
     closed = Signal()
 
@@ -1441,25 +1563,25 @@ class Bone2DPage(SyncMixin, QWidget):
         super().__init__(); self.app = app; self.path = path
         rig = B.load_file(path); self.doc = RigDoc(path, rig); self.doc.anim = B.anim_of(rig, rig["cfg"]["default_anim"])
         self.mode = "setup"; self.t = 0.0; self.playing = False; self._loading = False; self._edit_open = False; self._tick = QTimer(self); self._tick.setTimerType(Qt.PreciseTimer); self._tick.setInterval(16); self._tick.timeout.connect(self._step)
-        self._last = time.monotonic(); self.line_n = 4; self.line_weight = True; self.auto_norm = False; self.sharp = 3.0; self.vweight = 100.0; self.link_mode = "link"; self.brush_r = 40.0; self.brush_str = 50.0; self.brush_sub = False
+        self._last = time.monotonic(); self.line_n = 4; self.line_weight = True; self.auto_norm = False; self.sharp = 3.0; self.vweight = 100.0; self.link_mode = "link"; self.brush_r = 40.0; self.brush_str = 50.0; self.brush_sub = False; self.protect_ext = False; self.fill_preview = None; self._key_clip = []; self.mesh_params = None; self.mirror_axis = "x"; self.sel_range = 9.0
         self.audio = RA.RigAudioPlayer(); self.canvas = (RigCanvasGL if (gl_ok() and rig["cfg"].get("gpu", True)) else RigCanvasCPU)(self); self.sheet = DopeSheet(self)
         root = QVBoxLayout(self); root.setContentsMargins(10, 8, 10, 10); root.setSpacing(8)
         # ---- top bar
-        top = QHBoxLayout(); top.setSpacing(4); top.addWidget(Btn("Back to editor", "home", "ghost", "Save the rig and go back to the timeline", self.close_page, h=32))
+        top = QHBoxLayout(); top.setSpacing(4); top.addWidget(Btn("Back to editor", "back", "ghost", "Save the rig and go back to the timeline", self.close_page, h=32))
         self.title = QLabel(); self.title.setObjectName("ProjTitle"); top.addSpacing(8); top.addWidget(self.title); top.addSpacing(14)
         self.modes = Segmented([("Setup", "setup"), ("Animate", "animate")], "setup"); self.modes.setFixedSize(190, 30); self.modes.setToolTip("Setup: pictures, mesh, bones and weights · Animate: pose the bones and make keyframes"); self.modes.changed.connect(self.set_mode); top.addWidget(self.modes); top.addStretch()
         top.addWidget(Btn("", "undo", "ghost", "Undo (Ctrl+Z)", self.undo, h=32)); top.addWidget(Btn("", "redo", "ghost", "Redo (Ctrl+Shift+Z)", self.redo, h=32))
         top.addWidget(Btn("Settings", "settings", "ghost", "Size, frame rate, smoothing, bone display …", self.open_config, h=32)); top.addWidget(Btn("Save", "save", "soft", "Save the rig (Ctrl+S)", self.save, h=32))
-        top.addWidget(Btn("Add to timeline", "plus", "accent", "Put this rig on the timeline at the playhead", self.add_to_timeline, h=32)); root.addLayout(top)
+        top.addWidget(Btn("Add to timeline", "track_add", "accent", "Put this rig on the timeline at the playhead", self.add_to_timeline, h=32)); root.addLayout(top)
         # ---- middle: tools | canvas | layers
         mid = QWidget(); ml = QHBoxLayout(mid); ml.setContentsMargins(0, 0, 0, 0); ml.setSpacing(8)
         bar = QFrame(); bar.setObjectName("toolbar"); bar.setStyleSheet("QFrame#toolbar{background:#232328;border:1px solid #34343b;border-radius:12px}"); bl = QVBoxLayout(bar); bl.setContentsMargins(6, 8, 6, 8); bl.setSpacing(4); self.tool_btns = {}
         self.group_last = {"mesh": "mesh", "bone": "bone"}
         for key, name, tip in TOOLS:
-            if key in ("vadd", "vdel", "vedit", "line"): continue                                  # these are modes of the Mesh editor / Bone tool (bar at the top left of the canvas)
+            if key in ("vadd", "vdel", "vedit", "vsub", "vclear", "line"): continue                                  # these are modes of the Mesh editor / Bone tool (bar at the top left of the canvas)
             if key == "mesh": name, tip = "Mesh editor", "Mesh editor: pick the mode at the top left — Auto mesh, Pencil (add points), Eraser (delete points), Edit (select / move points)."
             if key == "bone": name, tip = "Bone", "Bone: pick the mode at the top left — Drag (drag to draw one bone) or Line (click points along a tail / hair, then Enter)."
-            b = QToolButton(); b.setCheckable(True); b.setIcon(tool_icon(key, 34)); b.setIconSize(QSize(34, 34)); b.setFixedSize(58, 58); b.setToolTip("<b>%s</b><br>%s" % (name, tip)); b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.NoFocus)
+            b = QToolButton(); b.setCheckable(True); b.setIcon(app_icon("content_cut") if key == "cut" else tool_icon(key, 34)); b.setIconSize(QSize(34, 34)); b.setFixedSize(58, 58); b.setToolTip("<b>%s</b><br>%s" % (name, tip)); b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.NoFocus)
             b.setStyleSheet("QToolButton{background:transparent;border:1px solid transparent;border-radius:10px}QToolButton:hover{background:#2f2f37}QToolButton:checked{background:#1e3a8a;border:1px solid #2f6bff}")
             b.clicked.connect(lambda _=False, k=key: self.pick_tool(self.group_last.get(k, k))); bl.addWidget(b); self.tool_btns[key] = b
         bl.addStretch(); hs = QSplitter(Qt.Horizontal); hs.setChildrenCollapsible(False); hs.setHandleWidth(6); ml.addWidget(hs, 1); bar.setFixedWidth(bar.sizeHint().width() + 2); hs.addWidget(bar); hs.addWidget(self.canvas)       # drag the thin bars between the panels to resize them
@@ -1468,7 +1590,7 @@ class Bone2DPage(SyncMixin, QWidget):
         lw = QWidget(); lv = QVBoxLayout(lw); lv.setContentsMargins(0, 0, 0, 0); lv.setSpacing(6); self.layers = LayerPanel(self)
         sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame); sa.setWidget(self.layers); lv.addWidget(sa, 1)
         row = QHBoxLayout(); row.setSpacing(4)
-        for tip, ic, fn in (("New folder (the selected pictures go into it)", "folder", self.new_group), ("Add pictures", "plus", self.pick_images), ("Import a Photoshop file (.psd): every layer becomes a picture, folders are kept", "image", self.pick_psd), ("Duplicate picture", "duplicate", self.dup_part), ("Delete the selected pictures / bones (Del)", "delete", self.delete_sel)):
+        for tip, ic, fn in (("New folder (the selected pictures go into it)", "new_folder", self.new_group), ("Add pictures", "add_photo", self.pick_images), ("Import a Photoshop file (.psd): every layer becomes a picture, folders are kept", "image", self.pick_psd), ("Duplicate picture", "duplicate", self.dup_part), ("Delete the selected pictures / bones (Del)", "delete", self.delete_sel)):
             row.addWidget(tool("", tip, fn, icon=ic, isize=20))
         row.addStretch(); lv.addLayout(row)
         orow = QHBoxLayout(); orow.setSpacing(6); ol = QLabel("0%"); ol.setStyleSheet("color:#8e8e9b"); self.op_slider = Slider(0, 100, 100, 100, 0); self.op_slider.changed.connect(self._set_opacity); self.op_slider.pressed.connect(self.begin_edit); self.op_slider.released.connect(self.end_edit)
@@ -1489,7 +1611,8 @@ class Bone2DPage(SyncMixin, QWidget):
     def _shortcuts(self):
         def sc(seq, fn):
             s = QShortcut(QKeySequence(seq), self); s.setContext(Qt.WidgetWithChildrenShortcut); s.activated.connect(fn); return s
-        sc("Ctrl+S", self.save); sc("Ctrl+Z", self.undo); sc("Ctrl+Shift+Z", self.redo); sc("Ctrl+Y", self.redo); sc("Delete", self.delete_sel)
+        sc("Ctrl+S", self.save); sc("Ctrl+Z", self.undo); sc("Ctrl+Shift+Z", self.redo); sc("Ctrl+Y", self.redo); sc("Delete", self.delete_sel); sc("Ctrl+R", self._auto_connect)
+        sc("Ctrl+C", lambda: self.copy_keys(False)); sc("Ctrl+X", lambda: self.copy_keys(True)); sc("Ctrl+V", self.paste_keys); sc("Ctrl+D", self.dup_part); sc("Ctrl+A", self.select_all); sc("Ctrl+E", self._toggle_mesh_edit)
         sc("F2", self.rename_selected); sc("Space", self.toggle_play); sc("K", self.key_selected); self.build_sync_shortcuts(sc); sc("Left", lambda: self.step_frame(-1)); sc("Right", lambda: self.step_frame(1))
         for k, key in (("M", "mesh"), ("B", "bone"), ("V", "select"), ("L", "link"), ("D", "line"), ("S", "solo"), ("A", "lasso"), ("P", "physic"), ("W", "weight"), ("I", "vadd"), ("X", "vdel"), ("E", "vedit")): sc(k, lambda key=key: self.pick_tool(key))
     def rename_selected(self):
@@ -1512,20 +1635,20 @@ class Bone2DPage(SyncMixin, QWidget):
     def pick_dock(self, v): self.dock_stack.setCurrentIndex({"l": 0, "b": 1, "p": 2}[v])
     def set_mode(self, m):
         self.mode = m; self.modes.setValue(m); slide_visible(self.bot, m == "animate")
-        if m == "animate" and self.canvas.tool in ("mesh", "vadd", "vdel", "vedit", "bone", "link", "line", "lasso", "weight"): self.pick_tool("select", keep_mode=True)
+        if m == "animate" and self.canvas.tool in ("mesh", "vadd", "vdel", "vedit", "vsub", "vclear", "bone", "link", "line", "lasso", "cut", "weight"): self.pick_tool("select", keep_mode=True)
         self.refresh_props(); self.canvas.update(); self.sheet.update()
-    GROUP_OF = {"mesh": "mesh", "vadd": "mesh", "vdel": "mesh", "vedit": "mesh", "bone": "bone", "line": "bone"}
+    GROUP_OF = {"mesh": "mesh", "vadd": "mesh", "vdel": "mesh", "vedit": "mesh", "vsub": "mesh", "vclear": "mesh", "bone": "bone", "line": "bone"}
     def pick_tool(self, key, keep_mode=False):
         if key == "solo":
             self.canvas.solo = not self.canvas.solo; self.tool_btns["solo"].setChecked(self.canvas.solo); self.canvas.update(); return
-        self.canvas.tool = key; self.canvas.line_pts = []; self.canvas.lasso = []; grp = self.GROUP_OF.get(key, key)
+        self.canvas.tool = key; self.canvas.line_pts = []; self.canvas.lasso = []; self.canvas.cut_pts = []; self.canvas.pencil_last = None; grp = self.GROUP_OF.get(key, key)
         if grp in self.group_last: self.group_last[grp] = key
         for k, b in self.tool_btns.items():
             if k != "solo": b.setChecked(k == grp)
         for g, bar in self.mode_bars.items(): bar.setVisible(g == grp)
         for k, b in self.mode_btns.items(): b.setChecked(k == key)
         if not keep_mode:
-            if key in ("mesh", "vadd", "vdel", "vedit", "bone", "link", "line", "lasso", "weight") and self.mode != "setup": self.set_mode("setup")
+            if key in ("mesh", "vadd", "vdel", "vedit", "vsub", "vclear", "bone", "link", "line", "lasso", "cut", "weight") and self.mode != "setup": self.set_mode("setup")
             elif key == "physic" and self.mode != "animate": self.set_mode("animate")
         for k, c in self.cards_by_tool.items(): c.setVisible(k == key)
         self._sync_cards(); self.canvas.on_cards(); self.canvas.update()
@@ -1546,7 +1669,7 @@ class Bone2DPage(SyncMixin, QWidget):
         if p is None or p.get("mesh"): return
         im = self.rig["images"].get(p.get("img"))
         if not im: return
-        self.doc.checkpoint(); p["mesh"] = B.build_mesh(self.rig, p, float(self.rig["cfg"].get("mesh_density", 5.0)))
+        self.doc.checkpoint(); p["mesh"] = B.build_mesh(self.rig, p, (getattr(self, "mesh_params", None) or float(self.rig["cfg"].get("mesh_density", 5.0))))
         mine = {b["id"] for b in self.rig["bones"] if b.get("owner") == p["id"]}
         if mine: B.auto_weights(self.rig, p, mine, self.sharp)
         elif p.get("bone"): p["mesh"]["w"] = [[[p["bone"], 1.0]] for _ in p["mesh"]["uv"]]
@@ -1556,6 +1679,52 @@ class Bone2DPage(SyncMixin, QWidget):
         p = self.canvas.cur_part()
         if p is None: self.toast("Select a picture first"); return
         self.doc.checkpoint(); p.pop("mesh", None); self.ensure_mesh(p); self.canvas.sel_verts = set(); self.canvas.update()
+    def _open_mesh_dialog(self):
+        p = self.canvas.cur_part()
+        if p is None: self.toast("Select a picture first"); return
+        d = AutoMeshDialog(self)
+        if d.exec():
+            self.mesh_params = d._collect(); self._gen_mesh()
+    def _auto_connect(self):
+        p = self.canvas.cur_part()
+        if p is None or not p.get("mesh"): self.toast("Select a picture with a mesh"); return
+        old = copy.deepcopy(p["mesh"]); self.doc.checkpoint()
+        try: B.auto_connect(self.rig, p, protect_exterior=bool(self.protect_ext))
+        except Exception as ex: print("bone2d: auto connect failed:", ex)
+        if not self.canvas._mesh_ok(p["mesh"]): p["mesh"] = old; self.canvas.sel_verts = set(); self.toast("Could not connect those points — undone")
+        else: self.doc.touch(); self.canvas.update(); self.toast("Auto connect: %d triangles" % len(p["mesh"]["t"]))
+    def _fill_gaps(self):
+        p = self.canvas.cur_part()
+        if p is None or not p.get("mesh"): self.toast("Select a picture with a mesh"); return
+        if self.fill_preview is not None:                                  # second press = confirm
+            self.doc.checkpoint(); p["mesh"] = self.fill_preview; self.fill_preview = None
+            self.canvas.sel_verts = set(); self.doc.touch(); self.doc.dirty = True; self.update_title(); self.canvas.update()
+            self.toast("Filled the uncovered area"); return
+        added, proposed = B.fill_uncovered(self.rig, p)
+        if not proposed or added == 0: self.toast("No uncovered pixels — the mesh already covers the picture"); return
+        self.fill_preview = proposed; self.canvas.update(); self.toast("Preview — press Fill again to keep it, Esc to cancel")
+    def _mesh_op(self, fn, what):
+        p = self.canvas.cur_part()
+        if p is None or not p.get("mesh"): self.toast("Select a picture with a mesh"); return
+        old = copy.deepcopy(p["mesh"]); self.doc.checkpoint()
+        try: fn(p)
+        except Exception as ex: print("bone2d: %s failed:" % what, ex)
+        if not self.canvas._mesh_ok(p["mesh"]): p["mesh"] = old; self.canvas.sel_verts = set(); self.toast("Could not %s — undone" % what)
+        else: self.doc.touch(); self.canvas.update(); self.toast(what.capitalize())
+    def _quarter(self): self._mesh_op(lambda p: B.quarter_mesh(self.rig, p), "quarter")
+    def _merge_verts(self):
+        p = self.canvas.cur_part()
+        if p is None or not p.get("mesh"): self.toast("Select a picture with a mesh"); return
+        if len(self.canvas.sel_verts) < 2: self.toast("Select 2 or more mesh points first"); return
+        self._mesh_op(lambda p: B.merge_vertices(self.rig, p, self.canvas.sel_verts), "merge vertices")
+    def _mirror(self):
+        p = self.canvas.cur_part()
+        if p is None or not p.get("mesh"): self.toast("Select a picture with a mesh"); return
+        self._mesh_op(lambda p: B.mirror_mesh(self.rig, p, self.mirror_axis), "mirror")
+    def _reset_mesh(self):
+        p = self.canvas.cur_part()
+        if p is None: self.toast("Select a picture first"); return
+        self._gen_mesh()
     def _del_mesh(self):
         p = self.canvas.cur_part()
         if p is not None and p.get("mesh"): self.doc.checkpoint(); p.pop("mesh", None); self.canvas.sel_verts = set(); self.doc.touch(); self.layers.build(); self.canvas.update()
@@ -1585,11 +1754,11 @@ class Bone2DPage(SyncMixin, QWidget):
     def _build_mode_bars(self):
         """The mode choosers at the top left of the canvas: Mesh editor (Auto / Pencil / Eraser / Edit) and Bone (Drag / Line)."""
         self.mode_bars = {}; self.mode_btns = {}
-        for grp, items in (("mesh", (("mesh", "Auto", "Auto mesh"), ("vadd", "Pencil", "Pencil: add mesh points"), ("vdel", "Eraser", "Eraser: delete mesh points"), ("vedit", "Edit", "Edit: select and move mesh points"))),
+        for grp, items in (("mesh", (("mesh", "Auto", "Auto mesh"), ("vadd", "Pencil", "Pencil: add mesh points"), ("vdel", "Eraser", "Eraser: delete mesh points"), ("vedit", "Edit", "Edit: select and move mesh points"), ("vsub", "Add points", "Add points: drag to subdivide the mesh under the brush ([ / ] = brush size)"), ("vclear", "Clear", "Clear polygon: drag to remove the mesh under the brush ([ / ] = brush size)"))),
                            ("bone", (("bone", "Drag", "Drag to draw a bone"), ("line", "Line", "Click points along a tail / hair, then Enter: a chain of bones")))):
             f = Card(); f.setStyleSheet("QFrame{background:rgba(34,34,40,235);border:1px solid #3d3d46;border-radius:10px}"); h = QHBoxLayout(f); h.setContentsMargins(6, 6, 6, 6); h.setSpacing(4)
             for key, txt, tip in items:
-                b = QToolButton(); b.setCheckable(True); b.setIcon(tool_icon(key, 24)); b.setIconSize(QSize(24, 24)); b.setText(txt); b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon); b.setToolTip(tip); b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.NoFocus); b.setFixedHeight(32)
+                b = QToolButton(); b.setCheckable(True); b.setIcon(app_icon("add") if key == "vsub" else app_icon("delete_sweep") if key == "vclear" else tool_icon(key, 24)); b.setIconSize(QSize(24, 24)); b.setText(txt); b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon); b.setToolTip(tip); b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.NoFocus); b.setFixedHeight(32)
                 b.setStyleSheet("QToolButton{background:transparent;color:#e8e8ee;border:1px solid transparent;border-radius:8px;padding:0 8px}QToolButton:hover{background:#2f2f37}QToolButton:checked{background:#1e3a8a;border:1px solid #2f6bff}")
                 b.clicked.connect(lambda _=False, k=key: self.pick_tool(k)); h.addWidget(b); self.mode_btns[key] = b
             self.mode_bars[grp] = f; self.canvas.add_card(f, top=True)
@@ -1598,8 +1767,13 @@ class Bone2DPage(SyncMixin, QWidget):
         # auto mesh
         f, v = card_frame("Auto mesh"); s = Slider(1, 10, float(self.rig["cfg"].get("mesh_density", 5)), 5, 0); s.changed.connect(lambda x: self.rig["cfg"].__setitem__("mesh_density", float(x))); slider_row(v, "Density", s)
         s2 = Slider(1, 8, self.sharp, 3, 0); s2.changed.connect(lambda x: setattr(self, "sharp", float(x))); slider_row(v, "Sharpness", s2)
-        r = QHBoxLayout(); r.addWidget(Btn("Generate", "refresh", "accent", "Cut the selected picture into a mesh", self._gen_mesh, h=28)); r.addWidget(Btn("Remove", "delete", "soft", "Back to a flat picture", self._del_mesh, h=28)); v.addLayout(r)
-        r = QHBoxLayout(); r.addWidget(Btn("Auto weight", "center", "soft", "Give every vertex to the nearest bones", self._auto_weight, h=28)); r.addWidget(Btn("Smooth", "reset", "soft", "Soften the weights between neighbours", self._smooth_weights, h=28)); v.addLayout(r)
+        r = QHBoxLayout(); r.addWidget(Btn("Generate", "mesh", "accent", "Auto mesh settings: dot interval, boundary margin, alpha, presets", self._open_mesh_dialog, h=28)); r.addWidget(Btn("Remove", "delete", "soft", "Back to a flat picture", self._del_mesh, h=28)); v.addLayout(r)
+        r = QHBoxLayout(); r.addWidget(Btn("Auto weight", "auto_weight", "soft", "Give every vertex to the nearest bones", self._auto_weight, h=28)); r.addWidget(Btn("Smooth", "smooth", "soft", "Soften the weights between neighbours", self._smooth_weights, h=28)); v.addLayout(r)
+        t = Toggle("Protect edge exterior", self.protect_ext); t.toggled.connect(lambda on: setattr(self, "protect_ext", bool(on))); v.addWidget(t)
+        r = QHBoxLayout(); r.addWidget(Btn("Auto connect", "auto_connect", "soft", "Join the points again (Ctrl+R). Keep the outer edge on = Protect edge exterior", self._auto_connect, h=28)); r.addWidget(Btn("Fill gaps", "fill_gaps", "soft", "Find pixels without mesh, show a preview, then press again to confirm (Esc cancels)", self._fill_gaps, h=28)); v.addLayout(r)
+        sr = Slider(3, 30, self.sel_range, 9, 0); sr.changed.connect(lambda x: setattr(self, "sel_range", float(x))); slider_row(v, "Selection range", sr)
+        r = QHBoxLayout(); r.addWidget(Btn("Quarter", "quarter", "soft", "Split every triangle into 4 (keeps the shape)", self._quarter, h=28)); r.addWidget(Btn("Merge", "merge", "soft", "Join the selected mesh points into one", self._merge_verts, h=28)); v.addLayout(r)
+        r = QHBoxLayout(); r.addWidget(Btn("Mirror X", "flip", "soft", "Mirror the mesh left-right", lambda: (setattr(self, "mirror_axis", "x"), self._mirror()), h=28)); r.addWidget(Btn("Mirror Y", "flip", "soft", "Mirror the mesh top-bottom", lambda: (setattr(self, "mirror_axis", "y"), self._mirror()), h=28)); r.addWidget(Btn("Reset", "restart_alt", "soft", "Regenerate the auto mesh", self._reset_mesh, h=28)); v.addLayout(r)
         self.cards_by_tool["mesh"] = f; self.canvas.add_card(f)
         # line deform
         f, v = card_frame("Line deform"); s = Slider(1, 12, self.line_n, 4, 0); s.changed.connect(lambda x: setattr(self, "line_n", int(x))); slider_row(v, "Bones", s)
@@ -1620,22 +1794,22 @@ class Bone2DPage(SyncMixin, QWidget):
         s = Slider(1, 100, self.brush_str, 50, 0); s.changed.connect(lambda x: setattr(self, "brush_str", float(x))); slider_row(v, "Strength", s)
         t = Toggle("Subtract (erase)  ·  or hold Shift", False); t.toggled.connect(lambda on: setattr(self, "brush_sub", bool(on))); v.addWidget(t)
         t = Toggle("Auto normalize (other bones give way)", False); t.setToolTip("OFF (like Blender): every bone has its own weight, so several bones can cover the same place; they are shared out when drawn.\nON: painting a bone takes the weight from the others so the sum stays 100%."); t.toggled.connect(lambda on: setattr(self, "auto_norm", bool(on))); v.addWidget(t)
-        v.addWidget(Btn("Normalize all", "done", "soft", "Make the weights of every vertex of this picture add up to 100% (the ratios stay)", self._normalize_weights, h=28))
-        r = QHBoxLayout(); r.addWidget(Btn("Auto weight", "center", "soft", "Start again from the distance to the bones", self._auto_weight, h=28)); r.addWidget(Btn("Smooth", "reset", "soft", "Soften the weights between neighbours", self._smooth_weights, h=28)); v.addLayout(r)
+        v.addWidget(Btn("Normalize all", "normalize", "soft", "Make the weights of every vertex of this picture add up to 100% (the ratios stay)", self._normalize_weights, h=28))
+        r = QHBoxLayout(); r.addWidget(Btn("Auto weight", "auto_weight", "soft", "Start again from the distance to the bones", self._auto_weight, h=28)); r.addWidget(Btn("Smooth", "smooth", "soft", "Soften the weights between neighbours", self._smooth_weights, h=28)); v.addLayout(r)
         self.cards_by_tool["weight"] = f; self.canvas.add_card(f)
         # lasso
         f, v = card_frame("Lasso — weights"); self.lasso_info = QLabel("0 vertices selected"); self.lasso_info.setStyleSheet("color:#e8e8ee;background:transparent"); v.addWidget(self.lasso_info)
         self.lasso_bone = QLabel("Bone: —"); self.lasso_bone.setStyleSheet("color:#a9a9b6;background:transparent"); v.addWidget(self.lasso_bone)
         s = Slider(0, 100, self.vweight, 100, 0); s.changed.connect(lambda x: setattr(self, "vweight", float(x))); slider_row(v, "Weight", s, "%d%%")
-        r = QHBoxLayout(); r.addWidget(Btn("Assign to bone", "done", "accent", "Give the selected vertices this weight for the selected bone", self._assign, h=28)); r.addWidget(Btn("Smooth", "reset", "soft", "", self._smooth_weights, h=28)); v.addLayout(r)
-        r = QHBoxLayout(); r.addWidget(Btn("Select all", "center", "soft", "", self._select_all_verts, h=28)); r.addWidget(Btn("Clear", "close", "soft", "Esc", lambda: (self.canvas.sel_verts.clear(), self.verts_changed()), h=28)); v.addLayout(r)
+        r = QHBoxLayout(); r.addWidget(Btn("Assign to bone", "assign", "accent", "Give the selected vertices this weight for the selected bone", self._assign, h=28)); r.addWidget(Btn("Smooth", "smooth", "soft", "", self._smooth_weights, h=28)); v.addLayout(r)
+        r = QHBoxLayout(); r.addWidget(Btn("Select all", "select_all", "soft", "", self._select_all_verts, h=28)); r.addWidget(Btn("Clear", "close", "soft", "Esc", lambda: (self.canvas.sel_verts.clear(), self.verts_changed()), h=28)); v.addLayout(r)
         self.cards_by_tool["lasso"] = f; self.canvas.add_card(f)
         # physic
         f, v = card_frame("Physic"); self.ph_name = QLabel("Select a bone"); self.ph_name.setStyleSheet("color:#a9a9b6;background:transparent"); v.addWidget(self.ph_name)
         self.ph_on = Toggle("Swing (hair, tail, cloth …)", False); self.ph_on.toggled.connect(lambda on: self._phys_set("on", bool(on))); v.addWidget(self.ph_on); self.ph = {}
         for key, txt in (("stiff", "Stiffness"), ("damp", "Damping"), ("grav", "Gravity")):
             s = Slider(0, 100, B.PHYS_DEFAULT[key], B.PHYS_DEFAULT[key], 0); s.changed.connect(lambda x, k=key: self._phys_set(k, float(x))); s.pressed.connect(self.begin_edit); s.released.connect(self.end_edit); slider_row(v, txt, s); self.ph[key] = s
-        v.addWidget(Btn("Apply to child bones", "duplicate", "soft", "Copy these values to every bone below the selected one", self._phys_children, h=28))
+        v.addWidget(Btn("Apply to child bones", "to_children", "soft", "Copy these values to every bone below the selected one", self._phys_children, h=28))
         self.cards_by_tool["physic"] = f; self.canvas.add_card(f); self._sync_cards()
     def _set_link_mode(self, k):
         self.link_mode = k
@@ -1747,8 +1921,8 @@ class Bone2DPage(SyncMixin, QWidget):
         sa, v = page(); sec = Section("Bone", "move"); self.b_name = TextField(); self.b_name.textChanged.connect(lambda t: self._set_obj("bone", "name", t))
         self.b_parent = Dropdown([], 120); self.b_parent.changed.connect(self._bone_parent); line(sec, "Name", self.b_name); line(sec, "Parent", self.b_parent)
         self.b_owner = label("", True, 11); self.b_owner.setWordWrap(True); sec.body.addWidget(self.b_owner)
-        sec.body.addWidget(Btn("Weight paint this bone", "adjust", "soft", "Paint how strongly this bone moves its picture (W)", lambda: self.pick_tool("weight"), h=28)); v.addWidget(sec)
-        self.b_setup = Section("Rest pose (pivot)", "center"); self.b_x = num(-9999, 9999, 1, "", 0.5); self.b_y = num(-9999, 9999, 1, "", 0.5); self.b_rot = num(-3600, 3600, 1, " °", 0.5); self.b_len = num(1, 9999, 0, "", 1.0)
+        sec.body.addWidget(Btn("Weight paint this bone", "brush", "soft", "Paint how strongly this bone moves its picture (W)", lambda: self.pick_tool("weight"), h=28)); v.addWidget(sec)
+        self.b_setup = Section("Rest pose (pivot)", "rest_pose"); self.b_x = num(-9999, 9999, 1, "", 0.5); self.b_y = num(-9999, 9999, 1, "", 0.5); self.b_rot = num(-3600, 3600, 1, " °", 0.5); self.b_len = num(1, 9999, 0, "", 1.0)
         for n, k in ((self.b_x, "x"), (self.b_y, "y"), (self.b_rot, "rot"), (self.b_len, "len")): n.changed.connect(lambda val, k=k: self._set_obj("bone", k, val, rest=True))
         line(self.b_setup, "Pivot X", self.b_x); line(self.b_setup, "Pivot Y", self.b_y); line(self.b_setup, "Angle", self.b_rot); line(self.b_setup, "Length", self.b_len); v.addWidget(self.b_setup)
         self.b_anim = Section("Pose at the playhead", "keys"); self.ch = {}
@@ -1789,7 +1963,7 @@ class Bone2DPage(SyncMixin, QWidget):
         rr = QHBoxLayout(); rr.addWidget(Btn("Lock", "lock", "soft", "", lambda: self._multi_flag("lock", True), h=28)); rr.addWidget(Btn("Unlock", "unlock", "soft", "", lambda: self._multi_flag("lock", False), h=28)); sec.body.addLayout(rr); v.addWidget(sec)
         sec = Section("Move together", "move"); self.m_dx = NumberField(0, -9999, 9999, 1, "", "", 0.5); self.m_dy = NumberField(0, -9999, 9999, 1, "", "", 0.5); line(sec, "By X", self.m_dx); line(sec, "By Y", self.m_dy)
         sec.body.addWidget(Btn("Move", "move", "soft", "Move the selected pictures and bones by this much", self._multi_move, h=28)); v.addWidget(sec)
-        sec = Section("Organise", "folder"); sec.body.addWidget(Btn("Put in a new folder", "folder", "soft", "", self.new_group, h=28)); sec.body.addWidget(Btn("Delete all selected", "delete", "danger", "", self.delete_sel, h=28)); v.addWidget(sec); v.addStretch(); self.pstack.addWidget(sa)
+        sec = Section("Organise", "organise"); sec.body.addWidget(Btn("Put in a new folder", "new_folder", "soft", "", self.new_group, h=28)); sec.body.addWidget(Btn("Delete all selected", "delete", "danger", "", self.delete_sel, h=28)); v.addWidget(sec); v.addStretch(); self.pstack.addWidget(sa)
     def _sel_obj(self):
         s = self.canvas.sel
         if not s: return None, None
@@ -1984,14 +2158,14 @@ class Bone2DPage(SyncMixin, QWidget):
     def _build_anim_bar(self, bot):
         row = QHBoxLayout(); row.setSpacing(6)
         self.a_sel = Dropdown([], 150); self.a_sel.changed.connect(self._pick_anim); row.addWidget(self.a_sel)
-        row.addWidget(Btn("New", "plus", "soft", "New animation", self.new_anim, h=28)); row.addWidget(Btn("Copy", "duplicate", "soft", "Duplicate this animation", self.dup_anim, h=28))
-        row.addWidget(Btn("Rename", "text", "soft", "Rename this animation", self.rename_anim, h=28)); row.addWidget(Btn("", "delete", "danger", "Delete this animation", self.del_anim, h=28)); row.addSpacing(8)
+        row.addWidget(Btn("New", "plus", "soft", "New animation", self.new_anim, h=28)); row.addWidget(Btn("Copy", "copy", "soft", "Duplicate this animation", self.dup_anim, h=28))
+        row.addWidget(Btn("Rename", "rename", "soft", "Rename this animation", self.rename_anim, h=28)); row.addWidget(Btn("", "delete", "danger", "Delete this animation", self.del_anim, h=28)); row.addSpacing(8)
         row.addWidget(Btn("", "previous", "ghost", "To the start", lambda: self.goto(0.0), h=28)); self.play_btn = Btn("", "play", "soft", "Play / pause (Space)", self.toggle_play, h=28); self.play_btn.setFixedWidth(46); row.addWidget(self.play_btn)
         self.t_field = NumberField(0, 0, 3600, 2, " s", "", 0.02); self.t_field.changed.connect(lambda v: self.goto(self.sheet.snap(v))); row.addWidget(self.t_field); row.addSpacing(6)
         row.addWidget(label("Length", True, 12)); self.a_dur = NumberField(2, 0.1, 600, 2, " s", "", 0.05); self.a_dur.changed.connect(self._set_dur); self.a_dur.finished.connect(self.end_edit); row.addWidget(self.a_dur)
         self.a_loop = Dropdown([(n, v) for n, v in B.LOOPS], 110); self.a_loop.changed.connect(self._set_loop); row.addWidget(self.a_loop); row.addSpacing(6)
         row.addWidget(Btn("Key", "keyframe", "soft", "Key the selected bone at the playhead (K)", self.key_selected, h=28))
-        row.addWidget(Btn("Close loop", "refresh", "soft", "Copy the pose at 0 s to the end of the animation, so it loops without a jump", self.close_loop, h=28))
+        row.addWidget(Btn("Close loop", "close_loop", "soft", "Copy the pose at 0 s to the end of the animation, so it loops without a jump", self.close_loop, h=28))
         # the motion curve of the selected keys is edited in the curve box at the bottom right (CurveBox)
         row.addStretch(); bot.body.addLayout(row)
     def refresh_anims(self):
@@ -2028,6 +2202,43 @@ class Bone2DPage(SyncMixin, QWidget):
         self.doc.checkpoint()
         for k, oid, ch, is_part in sel: self.doc.drop_key(oid, ch, k, is_part)
         self.doc.touch(); self.sheet.update(); self.canvas.update()
+    def copy_keys(self, cut=False):
+        sel = list(self.sheet.sel_keys)
+        if not sel: self.toast("Select keys first"); return
+        self._key_clip = [(copy.deepcopy(k), oid, ch, is_part) for (k, oid, ch, is_part) in sel]
+        if cut: self.delete_keys(sel)
+        try:
+            from ..shared.theme import UI
+            ca = getattr(self.app, "cursor_aura", None)
+            if ca and UI.get("tl_fx_on", True):
+                pt = self.sheet.mapToGlobal(QPoint(self.sheet.width() // 2, self.sheet.height() // 2))
+                ca.start_copy_cut(pt, UI.get("tl_fx_copy_color", "#38bdf8"), UI.get("tl_fx_style", "glow"), min(0.45, float(UI.get("tl_fx_dur", 0.35))), 10.0)
+        except Exception: pass
+        self.toast(("Cut" if cut else "Copied") + " %d keys" % len(sel))
+    def paste_keys(self):
+        if not self._key_clip: self.toast("Nothing to paste"); return
+        t0 = min(k["t"] for k, *_ in self._key_clip); offset = self.t - t0; dur = float(self.doc.anim["dur"])
+        self.doc.checkpoint()
+        for (k, oid, ch, is_part) in self._key_clip:
+            nt = max(0.0, min(dur, k["t"] + offset))
+            nk = self.doc.set_key(oid, ch, nt, k["v"], part=is_part)
+            nk["e"] = list(k.get("e", [0.42, 0, 0.58, 1]))
+        self.doc.touch(); self.sheet.update(); self.canvas.update()
+        try:
+            from ..shared.theme import UI
+            ca = getattr(self.app, "cursor_aura", None)
+            if ca:
+                if UI.get("tl_fx_on", True):
+                    pt = self.sheet.mapToGlobal(QPoint(self.sheet.width() // 2, self.sheet.height() // 2))
+                    ca.trigger_paste(pt, UI.get("tl_fx_copy_color", "#38bdf8"), UI.get("tl_fx_style", "glow"), min(0.4, float(UI.get("tl_fx_dur", 0.35))))
+                else: ca.clear_aura()
+        except Exception: pass
+        self.toast("Pasted %d keys" % len(self._key_clip))
+    def select_all(self):
+        self.canvas.select_many([("part", p["id"]) for p in self.rig["parts"]])
+    def _toggle_mesh_edit(self):
+        if self.canvas.tool in ("mesh", "vadd", "vdel", "vedit"): self.pick_tool("select")
+        else: self.pick_tool("mesh")
     def key_selected(self):
         k, o = self._sel_obj()
         if o is None or k != "bone": _toast(self.app, "Select a bone first"); return
@@ -2051,7 +2262,7 @@ class Bone2DPage(SyncMixin, QWidget):
                     if not ks: continue
                     v0 = B.track_value(ks, 0.0, 0.0)
                     ks[:] = [k for k in ks if abs(k["t"] - 0.0) > 1e-6 and abs(k["t"] - a["dur"]) > 1e-6]
-                    ks.append({"t": 0.0, "v": v0, "e": [0, 0, 1, 1]}); ks.append({"t": a["dur"], "v": v0, "e": [0, 0, 1, 1]}); ks.sort(key=lambda k: k["t"])
+                    ks.append({"t": 0.0, "v": v0, "e": [0.42, 0, 0.58, 1]}); ks.append({"t": a["dur"], "v": v0, "e": [0.42, 0, 0.58, 1]}); ks.sort(key=lambda k: k["t"])
         self.doc.touch(); self.sheet.update(); self.canvas.update(); _toast(self.app, "Loop closed")
     # ---- time
     def goto(self, t, scrub=True):

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 85, "radius": 30, "threshold": 60, "color": "#200030"},
+    {"amount": 0}
+  ]
+}

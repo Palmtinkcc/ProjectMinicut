@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 45, "speed": 2.5, "seed": 9},
+    {"amount": 0}
+  ]
+}

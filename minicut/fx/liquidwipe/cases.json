@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"progress": 50, "angle": 35, "wobble": 45, "seed": 4},
+    {"progress": 20, "angle": -60, "wobble": 0}
+  ]
+}

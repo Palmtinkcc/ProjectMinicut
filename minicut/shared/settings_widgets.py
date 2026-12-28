@@ -65,10 +65,10 @@ class SideNav(QWidget):
             b.clicked.connect(lambda _=False, k=i: self.select(k, True)); v.addWidget(b); self.btns.append(b)
         v.addStretch(1); self._style(); self.select(0, False)
     def _style(self):
-        a = UI["ui_accent"]
+        a = UI["ui_accent"]; rad = min(16, int(UI.get("ui_radius", 16)))
         for b in self.btns:
-            b.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:8px;text-align:left;padding-left:12px;color:#c9c9d3;font-weight:700;font-size:13px;}"
-                            "QPushButton:hover{background:#2a2a2e;}QPushButton:checked{background:#2a2a2e;color:%s;}QPushButton:disabled{color:#5a5a62;}" % a)
+            b.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:%dpx;text-align:left;padding-left:12px;color:#c9c9d3;font-weight:700;font-size:13px;}"
+                            "QPushButton:hover{background:#2a2a2e;}QPushButton:checked{background:#2a2a2e;color:%s;}QPushButton:disabled{color:#5a5a62;}" % (rad, a))
     def select(self, i, emit=True):
         for k, b in enumerate(self.btns): b.setChecked(k == i)
         self.cur = i
@@ -84,11 +84,13 @@ class OptionList(QWidget):
         for i, t in enumerate(labels):
             b = QPushButton(t); b.setCheckable(True); b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.NoFocus); b.setFixedHeight(30)
             b.clicked.connect(lambda _=False, k=i: self.set(k, True)); v.addWidget(b); self.btns.append(b)
-        a = UI["ui_accent"]
-        for b in self.btns:
-            b.setStyleSheet("QPushButton{background:#2a2a2e;border:1px solid #3c3c3c;border-radius:8px;text-align:left;padding-left:12px;color:#c9c9d3;}"
-                            "QPushButton:hover{border-color:#5a5a62;}QPushButton:checked{border:1px solid %s;color:#ffffff;background:#26343a;}" % a)
+        self._style()
         self.set(0, False)
+    def _style(self):
+        a = UI["ui_accent"]; rad = min(15, int(UI.get("ui_radius", 16)))
+        for b in self.btns:
+            b.setStyleSheet("QPushButton{background:#2a2a2e;border:1px solid #3c3c3c;border-radius:%dpx;text-align:left;padding-left:12px;color:#c9c9d3;}"
+                            "QPushButton:hover{border-color:#5a5a62;}QPushButton:checked{border:1px solid %s;color:#ffffff;background:#26343a;}" % (rad, a))
     def set(self, i, emit=False):
         i = max(0, min(len(self.btns) - 1, int(i))); self.cur = i
         for k, b in enumerate(self.btns): b.setChecked(k == i)

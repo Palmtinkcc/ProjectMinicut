@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"size": 14, "fill": 75, "shape": "square", "bright": 40, "glow": 60, "gap": "#101018"},
+    {"size": 10, "glow": 0, "shape": "round"}
+  ]
+}

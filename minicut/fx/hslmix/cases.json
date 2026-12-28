@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"red_h": 25, "red_s": 40, "green_h": -30, "green_l": 20, "blue_s": -50},
+    {"yellow_h": -20, "cyan_s": 60, "magenta_l": -30}
+  ]
+}

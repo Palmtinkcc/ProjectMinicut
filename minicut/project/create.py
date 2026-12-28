@@ -692,6 +692,8 @@ class ProjectMixin:
         nav = [_NavItem("Projects", active=True), _NavItem("Template", star=True), _NavItem("Effects", star=True), _NavItem("Assets", star=True)]
         for n in nav: left.addWidget(n)         # Template / Effects / Assets have no page yet: a click does nothing
         left.addStretch()
+        wn_btn = Btn("What new?", "auto_awesome", "accent", "Version 40 Patch A — release notes & live previews", self.open_whats_new)
+        left.addWidget(wn_btn); left.addSpacing(6)
         left.addWidget(Btn("Settings", "settings", "soft", "", self.open_settings)); left.addSpacing(10)
         links = QHBoxLayout(); links.setSpacing(8); links.addWidget(_BrandIcon("github", GITHUB_URL, "GitHub")); links.addWidget(_BrandIcon("youtube", YOUTUBE_URL, "YouTube")); links.addStretch()
         left.addLayout(links)
@@ -891,6 +893,10 @@ class ProjectMixin:
     def _on_home_note(self, msg):
         self.toast.show_msg(msg)
 
+    def open_whats_new(self):
+        from .whatsnew import WhatsNewDialog
+        WhatsNewDialog(self).exec()
+
     def open_manage(self):
         d = ManageDialog(self)
         d.exec()
@@ -1012,8 +1018,9 @@ class ProjectMixin:
             path = os.path.join(folder, safe_name(self.proj.name) + ".minicut")
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(self.proj.to_dict(), f, ensure_ascii=False, indent=2)
+            os.replace(path + ".tmp", path)          # a crash while saving keeps the old project file
             self.proj.path = path
             self.settings.save()
             self.refresh_recent()

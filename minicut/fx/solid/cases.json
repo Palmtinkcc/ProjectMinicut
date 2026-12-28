@@ -1,0 +1,9 @@
+{
+  "cases": [
+    {},
+    {"color": "#2299ff", "mode": "over", "opacity": 50},
+    {"color": "#ffaa00", "mode": "multiply", "opacity": 80},
+    {"color": "#33ff88", "mode": "screen", "opacity": 60},
+    {"color": "#112233", "mode": "replace", "opacity": 40}
+  ]
+}

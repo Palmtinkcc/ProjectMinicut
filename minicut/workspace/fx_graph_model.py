@@ -11,9 +11,10 @@ colour parameter. "ex" lists the parameters that are exposed as a slider of the 
 import copy, json, re, time, uuid
 
 from ..render.fxpack.custom import (FX_NODE_TYPES, in_sockets, out_kind, collect_param_specs, compile_effect)
+from ..render.fxpack.shader_nodes import SHADER_CAT_ORDER
 
 CLIP_KIND = "minicut-fx-nodes"
-CAT_ORDER = ["Image", "Source", "Color", "Blur", "Distort", "Composite", "Utility", "Parameter"]
+CAT_ORDER = SHADER_CAT_ORDER + ["Image", "Source", "Color", "Blur", "Distort", "Composite", "Utility", "Parameter"]
 
 # extra words for the node search (English + Thai), on top of the node's title and category
 FX_KEYWORDS = {
@@ -71,7 +72,7 @@ def node_rows(typ: str) -> list:
     Row: {"out": slot or None, "in": socket or None, "kind": 'image'|'float'|'color'|param kind|None, "label", "param"}"""
     spec = FX_NODE_TYPES.get(typ)
     if not spec: return []
-    rows = [{"out": j, "in": None, "kind": out_kind(typ), "label": lab, "param": None} for j, lab in enumerate(spec.get("outs", []))]
+    rows = [{"out": j, "in": None, "kind": out_kind(typ, j), "label": lab, "param": None} for j, lab in enumerate(spec.get("outs", []))]
     used = set()
     for i, (lab, kind, pk) in enumerate(in_sockets(typ)):
         rows.append({"out": None, "in": i, "kind": kind, "label": lab, "param": pk})
@@ -100,8 +101,11 @@ def link_problem(graph: dict, a: str, fo: int, b: str, ti: int):
     if not (0 <= fo < max(1, len(FX_NODE_TYPES[ta].get("outs", [])))) or not FX_NODE_TYPES[ta].get("outs"): return "That socket is not an output"
     socks = in_sockets(tb)
     if not (0 <= ti < len(socks)): return "That socket is not an input"
-    want, got = socks[ti][1], out_kind(ta)
-    if got != want: return "These sockets do not fit (%s -> %s)" % (got, want)
+    want, got = socks[ti][1], out_kind(ta, fo)
+    # Polymorphic Data Flow: float, vec2, vec3, color, image auto-cast between each other
+    _poly = {"float", "vec2", "vec3", "color", "image", "int", "bool"}
+    if got != want and not (got in _poly and want in _poly):
+        return "These sockets do not fit (%s -> %s)" % (got, want)
     if _reaches(graph, b, a): return "That link would make a loop"
     return None
 
@@ -143,6 +147,7 @@ def normalize(graph) -> dict:
         if link_problem(out, a, fo, b, ti) is None:
             out["links"] = [l for l in out["links"] if not (l["to"] == b and l["ti"] == ti)]
             out["links"].append({"from": a, "fo": fo, "to": b, "ti": ti})
+    if isinstance(graph.get("ui"), list): out["ui"] = [[str(k) for k in r] for r in graph["ui"] if isinstance(r, list)]
     return out
 
 
@@ -251,7 +256,7 @@ class FxDoc:
         self._push()
         n = {"id": new_id(), "type": typ, "x": round(float(x), 1), "y": round(float(y), 1), "p": node_defaults(typ)}
         if p: n["p"].update(p)
-        self.graph["nodes"].append(n); self._changed(); return n["id"]
+        self.graph["nodes"].append(n); self._unique_key(n); self._changed(); return n["id"]
 
     def remove_nodes(self, ids):
         ids = set(ids)
@@ -285,6 +290,11 @@ class FxDoc:
         n = self.node(nid)
         if n is None or n["p"].get(key) == value: return False
         self._push(("p", nid, key)); n["p"][key] = value; self._changed(); return True
+
+    def set_ui(self, rows):
+        """How the effect's controls are laid out (rows of keys)."""
+        if self.graph.get("ui") == rows: return False
+        self._push(); self.graph["ui"] = rows; self._changed(); return True
 
     def set_expose(self, nid, key, on, label=None):
         n = self.node(nid)
@@ -345,11 +355,23 @@ class FxDoc:
         # normalize() may have given new ids to duplicates; match links by the ids that survived
         for n in sub["nodes"]:
             old = n["id"]; n = copy.deepcopy(n); n["id"] = new_id(); n["x"] = round(n["x"] + dx, 1); n["y"] = round(n["y"] + dy, 1)
-            remap[old] = n["id"]; self.graph["nodes"].append(n)
+            remap[old] = n["id"]; self.graph["nodes"].append(n); self._unique_key(n)
         for l in sub["links"]:
             if l["from"] in remap and l["to"] in remap:
                 self.graph["links"].append({"from": remap[l["from"]], "fo": l["fo"], "to": remap[l["to"]], "ti": l["ti"]})
         self._changed(); return list(remap.values())
+
+    def _unique_key(self, node):
+        """A new Parameter block must not share the key of another one (they would become a single slider)."""
+        if not node["type"].startswith("fx_param_"): return
+        first = "color" if node["type"] == "fx_param_color" else "amount"
+        used = {str(o["p"].get("key") or "").strip() for o in self.graph["nodes"] if o is not node and o["type"].startswith("fx_param_")}
+        base = str(node["p"].get("key") or "").strip() or first
+        if base not in used: return
+        i = 2
+        while "%s%d" % (base, i) in used: i += 1
+        node["p"]["key"] = "%s%d" % (base, i)
+        node["p"]["label"] = "%s %d" % (node["p"].get("label") or base.title(), i)
 
     def duplicate(self, ids): return self.paste(self.copy_nodes(ids))
 

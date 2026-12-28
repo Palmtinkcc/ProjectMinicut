@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"kind": "wave", "amount": 18, "size": 70, "speed": 1.2},
+    {"kind": "wave", "amount": 0},
+    {"kind": "noise"}
+  ]
+}

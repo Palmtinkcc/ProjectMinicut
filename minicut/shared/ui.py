@@ -40,6 +40,11 @@ def _font(px, bold=False, base=None):
 def _clamp(v, lo, hi): return max(lo, min(hi, v))
 
 
+def input_radius(h=28.0):
+    """Corner radius for standard inputs/buttons/dropdowns (default full pill, adjustable in Theme settings)."""
+    return min(float(UI.get("ui_radius", 16)), max(0.0, float(h) / 2.0))
+
+
 # ---------------------------------------------------- animation helpers (shared by every control) ------------------------------
 def anim_to(w, name, target, ms=150, default=0.0, curve=QEasingCurve.OutCubic):
     """Slide the number w._v_<name> to `target` and repaint on every step (hover fades, switch knobs, tab underlines ...)."""
@@ -272,7 +277,8 @@ class NumberField(QWidget):
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = _p(self); r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
         editing = self.ed.isVisible()
-        p.setPen(QPen(QColor(c["accent"]) if editing else QColor(c["line"] if not self._hover else c["dim"]), 1)); p.setBrush(QColor(c["field"] if not self._hover else c["field_h"])); p.drawRoundedRect(r, 7, 7)
+        p.setPen(QPen(QColor(c["accent"]) if editing else QColor(c["line"] if not self._hover else c["dim"]), 1)); p.setBrush(QColor(c["field"] if not self._hover else c["field_h"]))
+        rad = input_radius(r.height()); p.drawRoundedRect(r, rad, rad)
         if self.prefix: p.setPen(QColor(c["dim"])); p.setFont(_font(11, True)); p.drawText(QRectF(9, 0, 22, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.prefix)
         if not editing:
             txt = fmt_num(self.v, self.dec); p.setFont(_font(13)); tw = p.fontMetrics().horizontalAdvance(txt)
@@ -457,8 +463,8 @@ class _DropPopup(_PopupBase):
         inner = QWidget(); inner.setStyleSheet("background:transparent;border:none;"); v = QVBoxLayout(inner); v.setContentsMargins(1, 1, 1, 1); v.setSpacing(1); self._cur_btn = None
         for i, (text, _d) in enumerate(items):
             b = QPushButton(text); b.setCursor(Qt.PointingHandCursor); b.setFocusPolicy(Qt.NoFocus); on = i == cur
-            b.setStyleSheet("QPushButton{background:%s;color:%s;border:none;border-radius:6px;text-align:left;padding:6px 12px;font-size:13px;}QPushButton:hover{background:%s;}"
-                            % (c["accent_d"] if on else "transparent", "#ffffff" if on else c["text"], c["field_h"]))
+            b.setStyleSheet("QPushButton{background:%s;color:%s;border:none;border-radius:%dpx;text-align:left;padding:6px 12px;font-size:13px;}QPushButton:hover{background:%s;}"
+                            % (c["accent_d"] if on else "transparent", "#ffffff" if on else c["text"], int(min(14, input_radius(28))), c["field_h"]))
             b.clicked.connect(lambda _=False, i=i: (self.picked.emit(i), self.close())); v.addWidget(b)
             if on: self._cur_btn = b
         self.sc.setWidget(inner); outer.addWidget(self.sc)
@@ -492,7 +498,8 @@ class Dropdown(QWidget):
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = _p(self); r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
         h = anim_val(self, "h", 1.0 if self._hover else 0.0)
-        p.setPen(QPen(mixc(c["line"], c["dim"], h), 1)); p.setBrush(mixc(c["field"], c["field_h"], h)); p.drawRoundedRect(r, 7, 7)
+        p.setPen(QPen(mixc(c["line"], c["dim"], h), 1)); p.setBrush(mixc(c["field"], c["field_h"], h))
+        rad = input_radius(r.height()); p.drawRoundedRect(r, rad, rad)
         p.setPen(QColor(c["text"])); p.setFont(self._label_font()); p.drawText(QRectF(10, 0, self.width() - 32, self.height()), Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(self.currentText(), Qt.ElideRight, self.width() - 34))
         p.drawPixmap(self.width() - 22, int(self.height() / 2 - 8), svg_pixmap("expand_more", c["dim"], 16))
     def _label_font(self): return _font(13 if self.height() >= 26 else 11)
@@ -614,14 +621,16 @@ class Segmented(QWidget):
     def _rects(self):
         n = max(1, len(self.items)); w = self.width() / n; return [QRectF(i * w, 0, w, self.height()) for i in range(n)]
     def paintEvent(self, e):
-        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = pal(); p.setPen(Qt.NoPen); p.setBrush(QColor(c["field"])); p.drawRoundedRect(QRectF(self.rect()), 8, 8)
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = pal(); p.setPen(Qt.NoPen); p.setBrush(QColor(c["field"]))
+        rad = input_radius(self.height()); irad = max(0.0, rad - 2.0)
+        p.drawRoundedRect(QRectF(self.rect()), rad, rad)
         n = max(1, len(self.items)); cw = self.width() / n; ci = self._idx()
         if ci >= 0:
             pos = anim_val(self, "pos", ci) if anim_running(self, "pos") else ci
-            p.setBrush(QColor(c["accent_d"])); p.setPen(QPen(QColor(c["accent"]), 1)); p.drawRoundedRect(QRectF(pos * cw, 0, cw, self.height()).adjusted(2, 2, -2, -2), 6, 6)
+            p.setBrush(QColor(c["accent_d"])); p.setPen(QPen(QColor(c["accent"]), 1)); p.drawRoundedRect(QRectF(pos * cw, 0, cw, self.height()).adjusted(2, 2, -2, -2), irad, irad)
         for i, (r, (text, val)) in enumerate(zip(self._rects(), self.items)):
             on = val == self.cur; rr = r.adjusted(2, 2, -2, -2)
-            if (not on) and i == self._hov: p.setBrush(QColor(c["field_h"])); p.setPen(Qt.NoPen); p.drawRoundedRect(rr, 6, 6)
+            if (not on) and i == self._hov: p.setBrush(QColor(c["field_h"])); p.setPen(Qt.NoPen); p.drawRoundedRect(rr, irad, irad)
             p.setPen(QColor("#ffffff" if on else c["dim"])); p.setFont(_font(12, on)); p.drawText(r, Qt.AlignCenter, text)
     def mouseMoveEvent(self, e):
         h = next((i for i, r in enumerate(self._rects()) if r.contains(e.position())), -1)
@@ -649,7 +658,8 @@ class TextField(QWidget):
         return False
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = pal()
-        p.setPen(QPen(QColor(c["accent"] if self._focus else c["line"]), 1)); p.setBrush(QColor(c["field"])); p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 7, 7)
+        r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5); rad = input_radius(r.height())
+        p.setPen(QPen(QColor(c["accent"] if self._focus else c["line"]), 1)); p.setBrush(QColor(c["field"])); p.drawRoundedRect(r, rad, rad)
 
 
 class TextBox(QWidget):
@@ -667,7 +677,8 @@ class TextBox(QWidget):
         return False
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = pal()
-        p.setPen(QPen(QColor(c["accent"] if self._focus else c["line"]), 1)); p.setBrush(QColor(c["field"])); p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 8, 8)
+        r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5); rad = min(float(UI.get("ui_radius", 16)), 14.0)
+        p.setPen(QPen(QColor(c["accent"] if self._focus else c["line"]), 1)); p.setBrush(QColor(c["field"])); p.drawRoundedRect(r, rad, rad)
 
 
 # ========================================================= Btn ==========================================================
@@ -725,7 +736,7 @@ class Btn(QPushButton):
         if on: bg, fg, br = QColor(c["accent_d"]), "#ffffff", QColor(c["accent"])
         if down: bg = QColor(c["field_h"] if self.kind != "accent" else "#1aa9c0"); r = r.adjusted(1, 1, -1, -1)         # a small push when pressed
         if not en: fg = "#5d6476"
-        p.setPen(QPen(QColor(br), 1)); p.setBrush(QColor(bg)); p.drawRoundedRect(r, 8, 8)
+        p.setPen(QPen(QColor(br), 1)); p.setBrush(QColor(bg)); rad = input_radius(r.height()); p.drawRoundedRect(r, rad, rad)
         show_lbl = self._show_label()
         fm = QFontMetrics(_font(13, True)); tw = fm.horizontalAdvance(self.label) if show_lbl else 0; iw = 18 if self.ic else 0; gap = 6 if (self.ic and show_lbl) else 0
         x = (self.width() - (tw + iw + gap)) / 2
@@ -756,10 +767,11 @@ class KeyDot(QWidget):
     """Keyframe diamond: grey = no keyframes, cyan = this property is animated, yellow = a keyframe sits at the playhead."""
     clicked = Signal()
     def __init__(self):
-        super().__init__(); self.state = 0; self.setFixedSize(22, 22); self.setCursor(Qt.PointingHandCursor); self.setToolTip("Keyframe: add / remove at the playhead")
+        super().__init__(); self.state = 0; self.color = None; self.setFixedSize(22, 22); self.setCursor(Qt.PointingHandCursor); self.setToolTip("Keyframe: add / remove at the playhead")
     def setState(self, on, any_): self.state = 2 if on else (1 if any_ else 0); self.update()
     def paintEvent(self, e):
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); c = pal(); col = {0: "#4a4a54", 1: c["accent"], 2: c["key"]}[self.state]
+        if self.color and self.state: col = self.color          # the colour of this kind of keyframe
         cx, cy, r = self.width() / 2, self.height() / 2, 5.5; poly = QPolygonF([QPointF(cx, cy - r), QPointF(cx + r, cy), QPointF(cx, cy + r), QPointF(cx - r, cy)])
         p.setPen(QPen(QColor(col), 1.4)); p.setBrush(QColor(col) if self.state == 2 else Qt.NoBrush); p.drawPolygon(poly)
     def mouseReleaseEvent(self, e):

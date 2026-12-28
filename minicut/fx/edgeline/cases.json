@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"width": 3.0, "threshold": 25, "color": "#00ffcc", "opacity": 80},
+    {"opacity": 0}
+  ]
+}

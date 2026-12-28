@@ -32,7 +32,13 @@ def cache_dir():
 def test_card(w=CARD_W):
     """Fixed BGRA test picture. The same bytes every time (no random numbers)."""
     if _STATE["card"] is not None and _STATE["card"].shape[1] == w: return _STATE["card"]
-    h = int(round(w * 9 / 16)); img = np.zeros((h, w, 4), np.uint8); img[..., 3] = 255
+    h = int(round(w * 9 / 16))
+    try:          # the sample picture (assets/fx_sample.png); the drawn card below is only for when it is missing
+        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fx_sample.png")
+        pic = cv2.imdecode(np.fromfile(f, np.uint8), cv2.IMREAD_COLOR)          # works with non-English folder names too
+        _STATE["card"] = np.ascontiguousarray(cv2.cvtColor(cv2.resize(pic, (w, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2BGRA)); return _STATE["card"]
+    except Exception: pass
+    img = np.zeros((h, w, 4), np.uint8); img[..., 3] = 255
     xs = np.linspace(0, 1, w, dtype=np.float32)[None, :]; ys = np.linspace(0, 1, h, dtype=np.float32)[:, None]
     img[..., 0] = (255 * (1 - xs) * (0.4 + 0.6 * ys)).astype(np.uint8)                     # soft colour gradient (background)
     img[..., 1] = (255 * (0.25 + 0.75 * ys) * (0.5 + 0.5 * xs)).astype(np.uint8)

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 120, "axis": "y"},
+    {"amount": -60, "axis": "x"}
+  ]
+}

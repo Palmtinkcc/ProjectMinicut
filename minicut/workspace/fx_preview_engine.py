@@ -16,7 +16,7 @@ from ..render.fxpack.custom import FX_NODE_TYPES, compile_effect, collect_param_
 LOOP_SECONDS = 3.0
 BASE_WIDTH = 960               # the picture is kept at most this wide; the work size is a fraction of it
 SAMPLE_NAMES = ["Color bars", "Landscape", "Shapes", "Gray ramp"]
-_TIME_NODES = ("fx_time", "fx_lfo", "fx_wave_warp", "fx_noise_tex")
+_TIME_NODES = ("fx_time", "fx_lfo", "fx_wave_warp", "fx_noise_tex", "sh_time", "sh_audio_fft", "sh_frame_delay", "sh_feedback", "sh_temporal_acc", "sh_pixel_trail", "sh_optical_flow")
 
 
 # ── test pictures ─────────────────────────────────────────────────────────────
@@ -133,7 +133,7 @@ def graph_is_animated(graph: dict) -> bool:
             try: return float(p.get(k, d))
             except Exception: return d
         typ = n["type"]
-        if n.get("id") in driven or typ == "fx_time": return True        # a wired parameter may follow time: keep drawing
+        if n.get("id") in driven or typ in ("fx_time", "sh_time", "sh_audio_fft", "sh_frame_delay", "sh_feedback", "sh_temporal_acc", "sh_pixel_trail", "sh_optical_flow"): return True        # a wired parameter may follow time: keep drawing
         if typ == "fx_noise_tex" and num("speed", 0.5) > 1e-9: return True
         if typ == "fx_wave_warp" and abs(num("amp", 20.0)) > 1e-9 and abs(num("speed", 1.0)) > 1e-9: return True
         if typ == "fx_lfo" and abs(num("speed", 0.5)) > 1e-9: return True

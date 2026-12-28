@@ -110,7 +110,9 @@ def set_color(m, t, color):
     else: m.marker_colors.pop(key(t), None)
 
 
-def color_of(m, t): return m.marker_colors.get(key(t)) or MARK_DEFAULT
+def color_of(m, t):
+    from .theme import UI
+    return m.marker_colors.get(key(t)) or UI.get("tl_mark", MARK_DEFAULT)
 
 
 def clear_marks(m): m.markers = []; m.marker_names = {}; m.marker_colors = {}

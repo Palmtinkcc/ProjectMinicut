@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 70, "slices": 20, "direction": "vertical", "seed": 5},
+    {"amount": 40, "slices": 8, "direction": "horizontal", "seed": 2}
+  ]
+}

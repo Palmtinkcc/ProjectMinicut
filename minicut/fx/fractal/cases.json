@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"kind": "mandel", "zoom": 50, "detail": 60, "mode": "screen", "opacity": 80},
+    {"opacity": 0}
+  ]
+}

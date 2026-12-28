@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"blur": 30, "spread": 8, "strength": 80, "color": "#ff3366", "opacity": 90},
+    {"blur": 20, "spread": 0, "strength": 20, "opacity": 60}
+  ]
+}

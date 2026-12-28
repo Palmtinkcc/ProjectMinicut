@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"distance": 30, "angle": 135, "blur": 25, "size": 6, "color": "#220044", "opacity": 85},
+    {"opacity": 0}
+  ]
+}

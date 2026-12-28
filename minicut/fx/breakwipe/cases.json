@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"jagged": 0, "progress": 40, "tilt": 25},
+    {"jagged": 0, "progress": 0},
+    {"jagged": 50}
+  ]
+}

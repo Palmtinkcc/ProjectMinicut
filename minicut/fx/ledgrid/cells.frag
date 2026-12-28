@@ -1,0 +1,11 @@
+uniform sampler2D u_sm; uniform vec2 u_sm_sz;
+uniform float u_s, u_r, u_br, u_aa; uniform int u_sq;
+void main() {
+  vec2 xy = floor(gl_FragCoord.xy);
+  vec2 lxy = mod(xy / u_s, 1.0) - 0.5;
+  float d = u_sq == 1 ? max(abs(lxy.x), abs(lxy.y)) : length(lxy);
+  float m = clamp((u_r - d) * u_aa + 0.5, 0.0, 1.0);
+  ivec2 ci = clamp(ivec2(xy / u_s), ivec2(0), ivec2(u_sm_sz) - 1);
+  vec3 col = texelFetch(u_sm, ci, 0).rgb * u_br;
+  o = vec4(col * m, m);
+}

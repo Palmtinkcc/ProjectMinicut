@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 8, "radius": 80, "size": 35, "turn": 50, "start": 30, "spin": 45},
+    {"count": 4, "turn": 0}
+  ]
+}

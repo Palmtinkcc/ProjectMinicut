@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"horizon": 45, "ripple": 18, "length": 35, "depth": 80, "reflect": 65, "speed": 1.2},
+    {"ripple": 0, "reflect": 100}
+  ]
+}

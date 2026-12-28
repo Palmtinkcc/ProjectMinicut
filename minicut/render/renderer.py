@@ -3,12 +3,15 @@ from ..shared.deps import *
 from ..shared.core import *
 from ..shared.compound import compound_identity, inner_layers
 from .nodegraph import *
-from .effects import apply_effects, clip_spills, time_used
+from . import textfx
+from . import textgl as _TGL
+from .effects import apply_effects, clip_spills, time_used, TEXT_FX, _effect_param_value
 from .fastcomp import blend_into, blend_mode, visible_rect, resize_part, covers_canvas, to_cv_matrix
 from .gpu import GPU
 from . import meshgl as _meshgl
 from . import ramgov as _ramgov
 from . import effects as _EFX
+from . import devstats as _DS
 try: from . import glfx as _GFX                      # render core, step 3: effects on the GPU (None when OpenGL is not there)
 except Exception: _GFX = None
 from . import rprof as _rp                  # Patch 47: frame stage profiler (off unless MINICUT_RPROF=1)
@@ -21,6 +24,7 @@ _text_cache = OrderedDict()
 def _mc37_composite_path(path, reason=None):
     """Log only path transitions, so diagnostics reveal the actual compositor without flooding the log."""
     _rp.note("path", path)
+    _DS.set_engine({"meshgl": "GPU", "gpu": "GPU", "cpu": "CPU"}.get(path, path))
     try:
         prev = getattr(_TLS, "_mc37_composite_path", None)
         key = (path, reason)
@@ -34,20 +38,74 @@ def _mc37_composite_path(path, reason=None):
         pass
 
 
+def _bend_path(path, degrees):
+    """Bend a text outline onto an arc. The points are moved, not the letters, so Thai marks stay on their base letter."""
+    box = path.boundingRect(); cx, cy = box.center().x(), box.center().y()
+    rad = box.width() / math.radians(degrees); out = QPainterPath(); out.setFillRule(path.fillRule())
+    for poly in path.toSubpathPolygons():
+        pts = []
+        seq = list(poly)
+        for a, b in zip(seq, seq[1:]):
+            n = max(1, int(math.hypot(b.x() - a.x(), b.y() - a.y()) / 3))          # long straight edges must bend too
+            for i in range(n):
+                x = a.x() + (b.x() - a.x()) * i / n - cx; y = a.y() + (b.y() - a.y()) * i / n - cy
+                ang = x / rad; r = rad - y
+                pts.append(QPointF(r * math.sin(ang), rad - r * math.cos(ang)))
+        if pts: out.addPolygon(QPolygonF(pts)); out.closeSubpath()
+    return out
+
+
+def text_at(c, lt):
+    """A text clip with its animated shape values taken at local time lt (rounded, so the caches get hits)."""
+    if c.get("kind") != "text": return c
+    out = dict(c); total = {"tspace": 0.0, "tskew": 0.0, "tcurve": 0.0}
+    tfx = []
+    for e in c.get("effects", []):
+        spec = textfx.SPECS.get(e.get("type"))
+        if spec and e.get("on", True):
+            vals = []
+            for key, _label, kind, dflt, _lo, _hi in spec[1]:
+                v = _effect_param_value(e, key, lt, dflt)
+                vals.append((key, round(float(v), 1) if kind in ("float", "int") else v))
+            tfx.append((e["type"], tuple(vals)))
+        k = TEXT_FX.get(e.get("type"))
+        if k and e.get("on", True): total[k] += float(_effect_param_value(e, "amount", lt, 0.0))
+    for k, step in (("tspace", 0.5), ("tskew", 0.5), ("tcurve", 1.0)): out[k] = round(total[k] / step) * step
+    out["tfx"] = tuple(tfx)
+    return out
+
+
 def render_text(c, q):
     q = max(0.05, q)
-    key = (c["text"], c["font"], c["fsize"], c["tcolor"], c["stroke"], c["scolor"], c["bold"], round(q, 3))
+    key = (c["text"], c["font"], c["fsize"], c["tcolor"], c["stroke"], c["scolor"], c["bold"], round(q, 3),
+           c.get("tspace", 0), c.get("tskew", 0), c.get("tcurve", 0), c.get("tfx", ()))
     if key in _text_cache: _text_cache.move_to_end(key); return _text_cache[key]
     font = QFont(c["font"]); font.setPixelSize(max(1, int(c["fsize"] * q))); font.setBold(bool(c["bold"]))
+    
+    space, skew, curve = c.get("tspace", 0), c.get("tskew", 0), c.get("tcurve", 0)
+    if space: font.setLetterSpacing(QFont.AbsoluteSpacing, space * q)
     fm = QFontMetrics(font); lines = (c["text"] or " ").split("\n")
     sw = int(c["stroke"] * q); pad = sw + 4
     w = max(1, max(fm.horizontalAdvance(l) for l in lines)) + 2 * pad; h = fm.height() * len(lines) + 2 * pad
-    img = QImage(w, h, QImage.Format_ARGB32_Premultiplied); img.fill(0)
-    p = QPainter(img); p.setRenderHint(QPainter.Antialiasing); path = QPainterPath()
-    for i, l in enumerate(lines):
-        path.addText(pad + (w - 2 * pad - fm.horizontalAdvance(l)) / 2, pad + fm.ascent() + i * fm.height(), font, l)
-    if sw > 0: p.strokePath(path, QPen(QColor(c["scolor"]), sw * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    p.fillPath(path, QColor(c["tcolor"])); p.end()
+    fx = [(t, dict(p)) for t, p in c.get("tfx", ())]
+    path = textfx.letters_path(lines, font, fm, w - 2 * pad, fx); path.translate(pad, pad)
+    path = textfx.warp(path, fx)
+    if skew or curve or any(t in textfx.SHAPE or t in textfx.LETTER for t, _ in fx):          # the picture is sized to the new shape, so nothing is cut off
+        if curve: path = _bend_path(path, curve)
+        if skew:
+            path = QTransform().shear(-math.tan(math.radians(skew)), 0).map(path)
+        box = path.boundingRect(); w = max(1, int(math.ceil(box.width()))) + 2 * pad; h = max(1, int(math.ceil(box.height()))) + 2 * pad
+        path.translate(pad - box.left(), pad - box.top())
+    # Tall marks (Thai tone marks above a vowel) reach past the font's line box: grow both sides so the centre stays put.
+    box = path.boundingRect(); m = sw + 1
+    gx = max(0, int(math.ceil(max(m - box.left(), box.right() + m - w)))); gy = max(0, int(math.ceil(max(m - box.top(), box.bottom() + m - h))))
+    if gx or gy: path.translate(gx, gy); w += 2 * gx; h += 2 * gy
+    extra = textfx.margin(fx, q)
+    if extra: path.translate(extra, extra); w += 2 * extra; h += 2 * extra
+    mid = path.boundingRect().center().x()
+    rows = [(mid - fm.horizontalAdvance(l) / 2, mid + fm.horizontalAdvance(l) / 2,
+             (h - fm.height() * len(lines)) / 2 + fm.ascent() + i * fm.height(), fm.ascent()) for i, l in enumerate(lines)]
+    img = textfx.paint(path, w, h, q, c, sw, fx, rows)
     img = img.convertToFormat(QImage.Format_ARGB32)
     arr = np.frombuffer(img.constBits(), np.uint8, count=img.sizeInBytes()).reshape(h, img.bytesPerLine())[:, :w * 4]
     arr = arr.reshape(h, w, 4).copy()   # memory order = B,G,R,A
@@ -300,13 +358,14 @@ class Renderer:
                 self._pc_bytes -= self.preview_cache.popitem(last=False)[1].nbytes
         return img
     def base_size(self, proj, c):
+        if c["kind"] == "fxbox": return None
         if c["kind"] == "text":
             img = render_text(c, 1.0); return img.shape[1], img.shape[0]
         src = self.pool.get(c)
         if not src or not src.w: return None
         f = min(proj.w / src.w, proj.h / src.h); return src.w * f, src.h * f
     def geometry(self, proj, c, t):
-        c = node_apply(proj, c, t, ui=True)
+        c = node_apply(proj, c, t, ui=True); c = text_at(c, t - c["start"])
         bs = self.base_size(proj, c)
         if not bs: return None
         lt = t - c["start"]; x, y, sx, sy, rot = (prop_at(c, k, lt) for k in ("x", "y", "sx", "sy", "rot"))
@@ -321,6 +380,7 @@ class Renderer:
         lt = t - c["start"]; op = prop_at(c, "opacity", lt) / 100
         sx, sy = prop_at(c, "sx", lt), prop_at(c, "sy", lt)
         if op <= 0.001 or abs(sx) < .01 or abs(sy) < .01: return None
+        c = text_at(c, lt)
         bs = self.base_size(proj, c)
         if not bs: return None
         bw, bh = bs; rot = prop_at(c, "rot", lt); odx, ody = origin_shift(c, bw, bh, sx, sy, rot)
@@ -337,8 +397,12 @@ class Renderer:
     def _expand(self, proj, c, t, q, out, depth):
         """Add the plan of clip c to out. A compound clip with nothing of its own to apply is not drawn as a picture: the clips inside it are
         planned instead, in its place (any depth), so they are composited by the normal (GPU) path with no extra layer."""
+        if c.get("kind") == "fxbox":          # effect box: no picture of its own, its effects act on everything drawn below it
+            if any(e.get("on", True) for e in (c.get("effects") or ())): out.append({"c": c, "lt": t - c["start"], "op": 1.0, "fx": True})
+            return
         if depth == 0: c = node_apply(proj, c, t)
-        if (c.get("kind") == "compound" and depth < 8 and compound_identity(c, t - c["start"], proj.w, proj.h) and not clip_has_mask(c)):
+        if (c.get("kind") == "compound" and depth < 8 and compound_identity(c, t - c["start"], proj.w, proj.h) and not clip_has_mask(c)
+                and not any(k.get("kind") == "fxbox" for k in c.get("children", ()))):
             for k in inner_layers(c, t): self._expand(proj, k, t, q, out, depth + 1)
             return
         p = self._plan(proj, c, t, q)
@@ -369,7 +433,27 @@ class Renderer:
         a Bone2D clip without effects comes back as a MeshJob, drawn by the GPU straight into the frame."""
         c = p["c"]; kind = c["kind"]; lt = p["lt"]; has_fx = bool(c.get("effects")) or clip_has_mask(c)
         if kind == "text":
-            img = render_text(c, min(4.0, max(0.1, math.ceil(q * p["ms"] * 4) / 4)))
+            q_t = min(4.0, max(0.1, math.ceil(q * p["ms"] * 4) / 4))
+            if mesh is not None and _GFX is not None and _GFX.active() and not os.environ.get("MINICUT_NO_GPU_TEXT") and not clip_spills(c):
+                fxi = self._gpu_fx_items(c, lt, None) if has_fx else None
+                if not has_fx or fxi is not None:
+                    tx_res = _TGL.build_text_passes(c, q_t)
+                    if tx_res is not None:
+                        tx_passes, tx_planes, tw, th = tx_res
+                        if max(tw, th) <= mesh.max_tex:
+                            base_job = _meshgl.CompoundJob(tw, th, [])
+                            if has_fx:
+                                fj = self._gpu_fx_job(c, p, base_job, fast, mesh, fxi)
+                                if fj is not None:
+                                    fj.groups = [tx_passes] + list(fj.groups)
+                                    fj.planes.update(tx_planes)
+                                    return fj, False
+                            else:
+                                return _meshgl.EffectJob(base_job, [tx_passes], tw, th, cache=False, planes=tx_planes), False
+            if mesh is not None and _GFX is not None and _GFX.active() and not os.environ.get("MINICUT_NO_GPU_TEXT") and clip_spills(c):
+                job = self._gpu_text_spill(c, p, q_t, fast, mesh)
+                if job is not None: return job, False
+            img = render_text(c, q_t)
         else:
             src = self.pool.get(c)
             if not src: return None, False
@@ -434,6 +518,29 @@ class Renderer:
             p = self._plan(proj, node_apply(proj, c, t), t, 1.0)
             return self._spill_pad(p, 1, 1, ratio=True) if p else (0.0, 0.0)
         except Exception: return 0.0, 0.0
+    def _gpu_text_spill(self, c, p, q_t, fast, mesh):
+        """Text with "Spill outside the media" effects, drawn and processed on the GPU. None: the CPU path does it
+        (a mask, an effect without spill or without a GPU version, too big)."""
+        if clip_has_mask(c): return None
+        for e in c.get("effects") or []:
+            t = e.get("type"); spec = _EFX.FX.get(t)
+            if not e.get("on", True) or spec is None or t.startswith(("tx_", "text_")): continue
+            if not e.get("spill") or spec.get("area"): return None
+        items = self._gpu_fx_items(c, p["lt"], None, spill_ok=True)
+        if not items: return None
+        first = _TGL.build_text_passes(c, q_t)
+        if first is None: return None
+        tw, th = first[2], first[3]; px, py = self._spill_pad(p, tw, th)
+        passes, planes, w, h = _TGL.build_text_passes(c, q_t, (px, py))
+        if max(w, h) > mesh.max_tex: return None
+        q2 = dict(p)
+        for key, f in (("bw", w / float(tw)), ("bh", h / float(th)), ("dw", w / float(tw)), ("dh", h / float(th))): q2[key] = p[key] * f
+        q2["_inner"] = (px, py, px + tw, py + th)
+        fj = self._gpu_fx_job(c, q2, _meshgl.CompoundJob(w, h, []), fast, mesh, items)
+        if fj is None: return None
+        for key in ("bw", "bh", "dw", "dh"): p[key] = q2[key]          # the layer is that much bigger, around the same centre
+        fj.groups = [passes] + list(fj.groups); fj.planes.update(planes)
+        return fj
     def _pad_for_spill(self, p, img):
         """The media with an empty border around it, for effects that draw outside the media: (picture, (x0, y0, x1, y1) of the media in it).
         The media keeps its size and place: the plan is told that the layer is that much bigger, around the same centre."""
@@ -465,7 +572,8 @@ class Renderer:
         _uses_copy_bg = any(e.get("type") == "copy_background" for e in (c.get("effects") or []) if e.get("on", True))
         if not _uses_copy_bg:
             sig = json.dumps([c.get("effects"), c.get("mask"), c.get("mask_shape"), c.get("mask_feather"), c.get("mask_layers"),
-                              (c.get("text"), c.get("font"), c.get("fsize"), c.get("tcolor"), c.get("stroke"), c.get("scolor"), c.get("bold")) if c["kind"] == "text" else None],
+                              (c.get("text"), c.get("font"), c.get("fsize"), c.get("tcolor"), c.get("stroke"), c.get("scolor"), c.get("bold"),
+                               c.get("tspace"), c.get("tskew"), c.get("tcurve")) if c["kind"] == "text" else None],
                              sort_keys=True, default=str)
             moving = c["kind"] in ("video", "gif", "bone2d")                       # the media itself changes with time
             static_id = (c["id"], sig); still = self._fx_still.get(static_id, False) and not moving
@@ -473,7 +581,14 @@ class Renderer:
             with self._fx_lock:
                 hit = self._fx_cache.get(key)
                 if hit is not None: self._fx_cache.move_to_end(key); _rp.count("fx_cache_hit"); return hit
-            t0 = time.perf_counter(); _t = _rp.t0(); out = self.apply_color(c, img, k=k, lt=lt, fast=fast, inner=inner, bg=None); _rp.end("fx:" + c["kind"], _t); _rp.count("fx_computed")
+            t0 = time.perf_counter(); _t = _rp.t0()
+            src = self.pool.get(c) if c["kind"] == "video" else None
+            if src is not None:          # Video Motion Blur asks for the frames around this one
+                ts, step, ds = src_time(c, lt), 1.0 / max(1.0, float(getattr(src, "fps", 0) or 30.0)), min(1.0, img.shape[1] / float(src.w))
+                _EFX._NB.fn = lambda off: src.frame(max(0.0, ts + off), ds); _EFX._NB.step = step; _EFX._NB.key = (c.get("path"), round(ts, 4))
+            try: out = self.apply_color(c, img, k=k, lt=lt, fast=fast, inner=inner, bg=None)
+            finally: _EFX._NB.fn = None
+            _rp.end("fx:" + c["kind"], _t); _rp.count("fx_computed")
             if self.live_play and getattr(_TLS, "preview", False): self._fx_note(c["id"], (time.perf_counter() - t0) * 1000.0)
             if out is not None:
                 if not moving and not time_used():                      # learned from this run: the picture is the same at every moment
@@ -553,13 +668,16 @@ class Renderer:
     # ---------------------------------------------------------------- one frame
     def render(self, proj, t, q, fast=False):
         depth = getattr(_TLS, "depth", 0); _TLS.depth = depth + 1; _pf = _rp.frame_begin() if depth == 0 else 0.0
+        _ds = _DS.frame_begin() if depth == 0 else 0.0
         try: return self._render(proj, t, q, fast, depth)
-        finally: _TLS.depth = depth; _rp.frame_end(_pf)
+        finally: _TLS.depth = depth; _rp.frame_end(_pf); _DS.frame_end(_ds)
     def _render(self, proj, t, q, fast, depth):
         W, H = max(2, int(round(proj.w * q))), max(2, int(round(proj.h * q)))
+        if depth == 0: _DS.set_frame_size(W, H)
         bg = QColor(proj.bg); bgr = (bg.blue(), bg.green(), bg.red())
         _t = _rp.t0(); plans = self._plans(proj, t, q, W, H); _rp.end("plan", _t); _rp.count("plans", len(plans))
         E = None
+        if depth == 0 and plans and any(p.get("fx") for p in plans): return self._render_fx(proj, plans, q, fast, W, H, bgr)
         if depth == 0 and plans:                                  # Patch 46: the whole frame on the GPU (preview and export threads), Bone2D as GPU meshes
             try: E = _meshgl.engine()
             except Exception: E = None
@@ -567,7 +685,7 @@ class Renderer:
             if all(p["c"].get("blend", "normal") in _meshgl.BLEND_IDS and not any(e.get("type") == "copy_background" and e.get("on", True) for e in (p["c"].get("effects") or [])) for p in plans):
                 try:
                     layers = self._gpu_layers(plans, q, fast, E)
-                    out = E.composite(layers, W, H, bgr)
+                    out = self._timed_gpu(E.composite, layers, W, H, bgr)
                     _mc37_composite_path("meshgl", "mesh GPU renderer active (Patch 46)")
                     return out
                 except Exception as ex:
@@ -586,7 +704,7 @@ class Renderer:
                             _t = _rp.t0(); img, _ = self._layer_image(p, q, fast, gpu=True); _rp.end("layer:" + p["c"]["kind"], _t)
                             if img is not None: layers.append((img, self._matrix(p, q, img.shape[1], img.shape[0]), p["op"]))
                         except Exception as ex: print("composite error:", ex)
-                    _t = _rp.t0(); out = gpu.draw(layers, W, H, bgr); _rp.end("qt_gpu:draw", _t)
+                    _t = _rp.t0(); out = self._timed_gpu(gpu.draw, layers, W, H, bgr); _rp.end("qt_gpu:draw", _t)
                     _mc37_composite_path("gpu", "OpenGL+GLSL compositing active (Patch 33)")
                     return out
                 _mc37_composite_path("cpu", gpu.status or "GPU unavailable")
@@ -606,20 +724,28 @@ class Renderer:
                 _t = _rp.t0(); self._draw_cpu(canvas, p, q, fast, precise, bg=bg_snap); _rp.end("cpu_draw:" + p["c"]["kind"], _t)
             except Exception as ex: print("composite error:", ex)
         return canvas
-    def _gpu_fx_ok(self, c):
+    @staticmethod
+    def _timed_gpu(fn, *a):
+        _g = _DS.gpu_begin()
+        try: return fn(*a)
+        finally: _DS.gpu_end(_g)
+    def _gpu_fx_ok(self, c, spill_ok=False):
         """Cheap test before anything is made: may the effect stack of this clip run as GPU nodes at all?"""
-        return bool(_GFX is not None and (c.get("effects") or clip_has_mask(c)) and not clip_spills(c) and not os.environ.get("MINICUT_NO_GPU_FX") and _GFX.active())
-    def _gpu_fx_items(self, c, lt, base_np):
+        return bool(_GFX is not None and (c.get("effects") or clip_has_mask(c)) and (spill_ok or not clip_spills(c)) and not os.environ.get("MINICUT_NO_GPU_FX") and _GFX.active())
+    def _gpu_fx_items(self, c, lt, base_np, spill_ok=False):
         """The (type, parameters) list of the clip's enabled effects when ALL of them can run as GPU nodes, else None. Decided before any picture is made.
         base_np: the picture (numpy) the effects will work on, or None for a picture that lives on the GPU (a rig, a compound): such a picture is never
         opaque, so the answer is asked of the builders (blurs and glows have see-through versions since render core step 3b)."""
-        if not self._gpu_fx_ok(c): return None
-        items = []
+        if not self._gpu_fx_ok(c, spill_ok): return None
+        items = []; area_seen = False
         for e in c.get("effects") or []:
             if not e.get("on", True): continue
             t = e.get("type"); spec = _EFX.FX.get(t)
             if spec is None: continue
-            if spec.get("area") or not _GFX.supported(t): return None
+            if not _GFX.supported(t) or t == "copy_background": return None
+            if spec.get("area"):
+                if area_seen: return None
+                area_seen = True
             try: items.append((t, _EFX._effect_params(e, spec, lt)))
             except Exception: return None
         if not items and not clip_has_mask(c): return None            # [] with a mask: only the mask runs as a node
@@ -628,28 +754,54 @@ class Renderer:
             if pl is None or pl.n < len(items): return None
         return items
     def _gpu_fx_job(self, c, p, base, fast, E, items=None):
-        """An EffectJob when EVERY enabled effect of the clip has an OpenGL version (and none needs the CPU: area / spill / copy_background, light effects
-        and blurs on see-through media); the effects then run on the layer's own GPU texture, in the frame's engine, with no upload and no read-back.
+        """An EffectJob when EVERY enabled effect of the clip has an OpenGL version (and none needs the CPU: spill / copy_background);
+        the effects then run on the layer's own GPU texture, in the frame's engine, with no upload and no read-back.
         Otherwise None: the CPU does the whole stack as before. base: the picture (numpy), a MeshJob or a CompoundJob."""
         isnp = isinstance(base, np.ndarray); lt = p["lt"]
+        _prep_t0 = time.perf_counter()
         if items is None: items = self._gpu_fx_items(c, lt, base if isnp else None)
         if items is None: return None
         if isnp: h, w = base.shape[:2]; ch = base.shape[2]; opaque = ch == 3 or _GFX._alpha_opaque(base)
         else: w, h = base.W, base.H; ch = 4; opaque = False
         if max(w, h) > E.max_tex: return None
+        planes = {}
+        for e in c.get("effects") or []:
+            if not e.get("on", True): continue
+            spec = _EFX.FX.get(e.get("type"))
+            if spec and spec.get("area"):
+                m = _EFX._area_mask({}, e.get("p") or {}, w, h)
+                planes["am"] = np.ascontiguousarray((m * 255.0 + 0.5).astype(np.uint8).reshape(h, w, 1)) if m is not None else np.full((1, 1, 1), 255, np.uint8)
+                break
         groups = []
         if items:
-            plan = _GFX.build_chain_shape(w, h, ch, opaque, items, _EFX._Ctx(max(1e-3, float(w) / max(1.0, float(p["bw"]))), lt, fast))
+            src = self.pool.get(c) if c.get("kind") == "video" else None
+            _set_nb = src is not None and any(t == "video_motion_blur" for t, _ in items)
+            if _set_nb:
+                ts = src_time(c, lt); step = 1.0 / max(1.0, float(getattr(src, "fps", 0) or 30.0))
+                ds_nb = min(1.0, 320.0 / max(1.0, float(max(getattr(src, "w", w), getattr(src, "h", h)))))
+                _EFX._NB.fn = lambda off: src.frame(max(0.0, ts + off), ds_nb); _EFX._NB.step = step; _EFX._NB.key = (c.get("path"), round(ts, 4))
+            try:
+                ctx = _EFX._Ctx(max(1e-3, float(w) / max(1.0, float(p["bw"]))), lt, fast); ctx.inner = p.get("_inner")
+                plan = _GFX.build_chain_shape(w, h, ch, opaque, items, ctx, extra=planes or None)
+            finally:
+                if _set_nb: _EFX._NB.fn = None
             if plan is None or plan.n < len(items): return None
+            if plan.extra: planes.update(plan.extra)
             groups = list(plan.groups)
-        planes = {}
         if clip_has_mask(c):                                        # the mask (made by the same function as for the CPU, cached) is a texture; its pass comes after the effects
             mp = self._gpu_mask_plane(c, w, h)
             if mp is not None:
                 from . import glfx_lib as _GL
                 groups.append([_GFX.Pass(_GL._MASKPASS, {}, {"u_in": "in", "u_mask": _GL.MASK_NAME}, "main")]); planes[_GL.MASK_NAME] = mp; _rp.count("mask_gpu")
         if not groups: return None
-        _rp.count("effect_gpu"); return _meshgl.EffectJob(base, groups, w, h, cache=bool(isnp and c.get("kind") == "image"), planes=planes)       # a still image: its texture is kept, only the passes run each frame
+        _rp.count("effect_gpu")
+        _fx_list = []
+        for _e in (c.get("effects") or ()):
+            if _e.get("on", True):
+                _DS.note(_e, "GPU")
+                if _e.get("type") in _EFX.FX: _fx_list.append(_e)
+        _prep_ms = (time.perf_counter() - _prep_t0) * 1000.0
+        return _meshgl.EffectJob(base, groups, w, h, cache=bool(isnp and c.get("kind") == "image"), planes=planes, fx_meta={"fx": _fx_list, "prep_ms": _prep_ms})       # a still image: its texture is kept, only the passes run each frame
     def _gpu_mask_plane(self, c, w, h):
         """The combined mask of the clip as an (h, w, 1) uint8 array; the same array object every time while the mask and the size stay the same."""
         cache = getattr(self, "_mask_gpu", None)
@@ -686,11 +838,71 @@ class Renderer:
             plans = self._plans(src.proj, float(ts), ds, W, H)
             for p in plans:
                 c = p["c"]
+                if p.get("fx"): _rp.count("compound_cpu_fallback"); return None
                 if c.get("blend", "normal") != "normal" or any(e.get("type") == "copy_background" and e.get("on", True) for e in (c.get("effects") or ())):
                     _rp.count("compound_cpu_fallback"); return None
             layers = self._gpu_layers(plans, ds, False, E); _rp.count("compound_gpu")
             return _meshgl.CompoundJob(W, H, layers)
         finally: _TLS.cdepth = d
+    # ---------------------------------------------------------------- effect box (a clip whose effects act on every layer below it)
+    def _fx_identity(self, W, H, q):
+        return self._matrix({"bw": W / q, "bh": H / q, "sx": 100.0, "sy": 100.0, "rot": 0.0, "cx": W / 2.0, "cy": H / 2.0}, q, W, H)
+    def _fx_gpu_layers(self, plans, q, fast, E, W, H, bgr):
+        """Layer list for the GPU: at each effect box everything drawn so far (over the project colour) becomes ONE sub-frame on the GPU,
+        the box's effects run on its texture, and the result is the only layer below the next ones. No read-back. None: a box needs the CPU."""
+        layers = []
+        for p in plans:
+            if p.get("fx"):
+                c = p["c"]; items = self._gpu_fx_items(c, p["lt"], None)
+                if not items: return None
+                solid = np.empty((2, 2, 3), np.uint8); solid[:] = bgr
+                bgl = (solid, self._matrix({"bw": W / q, "bh": H / q, "sx": 100.0, "sy": 100.0, "rot": 0.0, "cx": W / 2.0, "cy": H / 2.0}, q, 2, 2), 1.0, True, "normal")
+                job = _meshgl.CompoundJob(W, H, [bgl] + layers)
+                fj = self._gpu_fx_job(c, {"lt": p["lt"], "bw": W / q}, job, fast, E, items)
+                if fj is None: return None
+                layers = [(fj, self._fx_identity(W, H, q), 1.0, False, "normal")]; _rp.count("fxbox_gpu")
+            else:
+                got = self._gpu_layers([p], q, fast, E)
+                layers += got
+        return layers
+    def _fx_on_canvas(self, c, canvas, lt, q, proj, fast, bgr):
+        """The effects of the box on a finished frame (BGR) on the CPU / GL chooser path; see-through results show the project colour."""
+        out = apply_effects(c, canvas, max(1e-3, q), lt, fast)
+        if out is None: return canvas
+        if out.ndim == 3 and out.shape[2] == 4:
+            a = out[..., 3:4].astype(np.float32) * (1 / 255.0)
+            if float(a.min()) >= 0.999: return np.ascontiguousarray(out[..., :3])
+            bgc = np.array(bgr, np.float32).reshape(1, 1, 3)
+            return np.clip(out[..., :3].astype(np.float32) * a + bgc * (1 - a) + .5, 0, 255).astype(np.uint8)
+        return out
+    def _fx_alpha(self, canvas, acc, p, q, proj):
+        """An effect box inside a compound clip (picture over black + alpha plane): effects run on the straight-alpha picture."""
+        pic = _unmatte(canvas, acc); pic = apply_effects(p["c"], pic, max(1e-3, q), p["lt"], False)
+        if pic is None or pic.ndim != 3: return
+        if pic.shape[2] == 3: pic = cv2.cvtColor(pic, cv2.COLOR_BGR2BGRA); pic[..., 3] = acc
+        a = pic[..., 3]; canvas[...] = cv2.multiply(pic[..., :3], cv2.merge((a, a, a)), scale=1 / 255.0); acc[...] = a
+    def _render_fx(self, proj, plans, q, fast, W, H, bgr):
+        E = None
+        try: E = _meshgl.engine()
+        except Exception: E = None
+        if E is not None and all(p.get("fx") or (p["c"].get("blend", "normal") in _meshgl.BLEND_IDS and not any(e.get("type") == "copy_background" and e.get("on", True) for e in (p["c"].get("effects") or ()))) for p in plans):
+            try:
+                layers = self._fx_gpu_layers(plans, q, fast, E, W, H, bgr)
+                if layers is not None:
+                    out = self._timed_gpu(E.composite, layers, W, H, bgr); _mc37_composite_path("meshgl", "effect box on the GPU"); return out
+            except Exception as ex:
+                try: from .. import errors as _errors; _errors.report("gpu.composite", ex)
+                except Exception: pass
+                _meshgl.fail("drawing failed: %s" % (ex,))
+        _mc37_composite_path("cpu", "effect box on the CPU")
+        canvas = np.empty((H, W, 3), np.uint8); canvas[:] = bgr; precise = q >= 0.999 and not fast
+        for p in plans:
+            try:
+                if p.get("fx"): canvas = self._fx_on_canvas(p["c"], canvas, p["lt"], q, proj, fast, bgr); continue
+                need_bg = any(e.get("type") == "copy_background" and e.get("on", True) for e in (p["c"].get("effects") or ()))
+                self._draw_cpu(canvas, p, q, fast, precise, bg=canvas.copy() if need_bg else None)
+            except Exception as ex: print("composite error:", ex)
+        return canvas
     def render_alpha(self, proj, t, q):
         """One frame drawn over a transparent canvas, in ONE pass: (picture over black, alpha), both uint8. The alpha is added up while the
         layers are drawn. A blend mode inside is drawn with its blend mode and counts as normal for the alpha."""
@@ -700,6 +912,10 @@ class Renderer:
             plans = self._plans(proj, t, q, W, H)
             canvas = np.zeros((H, W, 3), np.uint8); acc = np.zeros((H, W), np.uint8); precise = q >= 0.999; _rp.count("compound_cpu_frames")
             for p in plans:
+                if p.get("fx"):
+                    try: self._fx_alpha(canvas, acc, p, q, proj)
+                    except Exception as ex: print("effect box error:", ex)
+                    continue
                 try:
                     need_bg = any(e.get("type") == "copy_background" and e.get("on", True) for e in (p["c"].get("effects") or ()))
                     _t = _rp.t0(); self._draw_cpu(canvas, p, q, False, precise, bg=canvas.copy() if need_bg else None, acc=acc); _rp.end("compound_cpu:" + p["c"]["kind"], _t)
@@ -835,6 +1051,7 @@ class RenderWorker(QThread):
             except Exception: pass
     def run(self):
         _TLS.preview = True
+        from . import prewarm as _prewarm
         try:                                  # Patch 35: this is the only thread that may run OpenGL effect chains
             from . import glfx; glfx.enable_current_thread()
         except Exception: pass
@@ -843,11 +1060,15 @@ class RenderWorker(QThread):
         if CFG.get("low_priority", True): lower_thread_priority()
         while True:
             with self.cv:
-                while self.job is None and self.alive: self.cv.wait()
+                while self.job is None and self.alive and not _prewarm.pending(): self.cv.wait()
                 if not self.alive: return
                 job, self.job = self.job, None
+            if job is None:                       # idle: prepare one shader / text atlas, then look for a frame again
+                _prewarm.step(); continue
             live, t, q, fast, ver = job
             snap, fpv = self._snapshot_for(live)
+            if (fpv, q) != getattr(self, "_warm_key", None) and not fast:
+                self._warm_key = (fpv, q); _prewarm.scan(snap, q)
             # Skip rendering when the last emitted frame is already current:
             # same content version, same time and quality.  This avoids a
             # redundant composite when the GUI re-requests the same frame

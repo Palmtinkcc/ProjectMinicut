@@ -8,6 +8,7 @@ them to image pixels, so the preview (lower resolution) looks the same as the ex
 from ..shared.deps import *
 from types import SimpleNamespace
 import threading
+from . import devstats as _DS, gpupolicy as _POL
 
 # Patch 33: GPU-accelerated effect helpers (optional — CPU fallback on any error)
 try:
@@ -24,6 +25,7 @@ try:                              # Patch 35: OpenGL effect chains (needs modern
 except Exception:
     _GLX = None
 
+_NB = threading.local()       # neighbour frames of a video clip (set by the renderer; used by Video Motion Blur)
 _REF = threading.local()      # the media inside a picture that has an empty border around it (spill): 3D objects and effects that size themselves from the picture read it
 _TIME = threading.local()     # set while an effect stack runs and something in it depends on the clip time (ctx.lt read, or keyframes)
 
@@ -218,37 +220,71 @@ def _apply_one(c, img, e, spec, k, lt, fast, inner, bg, lane):
     With `inner` (the picture has an empty border, see Renderer._pad_for_spill) an effect with Spill on works on the whole picture, so it can draw
     in the border. An effect with Spill off works on the media alone, exactly as on a picture without a border, and what is outside the media
     stays as the effects before it left it."""
+    _DS.note(e, "CPU")
+    _t0 = time.perf_counter()
     if img.shape[2] == 3 and not (lane is not None and lane(e)): img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
-    if inner is None or e.get("spill"): return _run_fx(c, img, e, spec, k, lt, fast, inner, bg)
-    x0, y0, x1, y1 = inner
-    img[y0:y1, x0:x1] = _run_fx(c, np.ascontiguousarray(img[y0:y1, x0:x1]), e, spec, k, lt, fast, None, bg)       # img is this layer's own array, never a cached one
-    return img
+    if inner is None or e.get("spill"): out = _run_fx(c, img, e, spec, k, lt, fast, inner, bg)
+    else:
+        x0, y0, x1, y1 = inner
+        img[y0:y1, x0:x1] = _run_fx(c, np.ascontiguousarray(img[y0:y1, x0:x1]), e, spec, k, lt, fast, None, bg)       # img is this layer's own array, never a cached one
+        out = img
+    _DS.note_detail(e, "CPU", (time.perf_counter() - _t0) * 1000.0, 100.0, 0.0)
+    return out
+
+
+# effects whose CPU and GPU versions draw a visibly different pattern: with GL on they stay on the GPU, so the picture does not change
+# from frame to frame (or between preview and export) when the speed chooser would switch sides
+_GPU_LOOK = frozenset("""dissolve fractalwarp fluidwarp fadenoise turbdisp offsetglitch heatmap fluidcurl scatterglitch warpnoise warptex
+burnwipe melting grunge dispmap psykoblobs shatter rgbglitch plasmawipe noise turbulence fbmfade vhsnoise sphere depthpart paperburn
+flix gradflow blocknoise deadgpu crystallize refraction""".split())
 
 
 def _gl_run(c, fx, i, img, k, lt, fast, bg, lane, inner=None):
     """Patch 35: the run of effects that starts at fx[i] and that the GPU library knows is done as ONE GPU job (one upload, one read-back),
     or on the CPU, whichever the Chooser measured to be faster for this combination and picture size.
     Returns (picture, index of the next effect) or None when the CPU should do effect i by itself (not supported / GL off / GL error)."""
-    items = []; idx = []; see = _see_through(img)
+    items = []; idx = []; see = _see_through(img); extra = {}; h, w = img.shape[:2]
     for j in range(i, len(fx)):
         e = fx[j]
         if not e.get("on", True): continue
         t = e.get("type"); spec = FX.get(t)
         if spec is None: continue
-        if spec.get("area") or not _GLX.supported(t): break
+        if not _GLX.supported(t): break
+        if spec.get("area") and ("am" in extra): break
         if inner is not None and not e.get("spill"): break          # this one stays inside the media: the CPU path crops it
         if see and t in _LIGHT_FX: break                            # see-through media: see _run_fx
-        try: items.append((t, _effect_params(e, spec, lt))); idx.append(j)
+        try:
+            prm = _effect_params(e, spec, lt)
+            if spec.get("area"):
+                m = _area_mask(prm, e.get("p") or {}, w, h)
+                extra["am"] = np.ascontiguousarray((m * 255.0 + 0.5).astype(np.uint8).reshape(h, w, 1)) if m is not None else np.full((1, 1, 1), 255, np.uint8)
+            if t == "copy_background" and "bg" not in extra and bg is not None:
+                bh, bw = bg.shape[:2]
+                bgi = bg if (bh == h and bw == w) else cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
+                extra["bg"] = np.ascontiguousarray(bgi)
+            items.append((t, prm)); idx.append(j)
         except Exception: break
     if not items: return None
-    plan = _GLX.build_chain(img, items, _Ctx(max(1e-3, float(k)), lt, fast))
+    ctx = _Ctx(max(1e-3, float(k)), lt, fast); ctx.inner = inner       # inner: where the media is inside a spilled picture
+    max_tex = getattr(getattr(_GLX._TLS, "engine", None), "max_tex", 16384)
+    if max(w, h) > max_tex: return None
+    plan = _GLX.build_chain(img, items, ctx, extra=extra or None)
     if plan is None: return None
+    if any(max(P.size) > max_tex for ps in plan.groups for P in ps if P.size): return None
     n = plan.n; end = idx[n - 1] + 1; h, w = img.shape[:2]
     key = (tuple(t for t, _ in items[:n]), (w * h) >> 15)
-    pick = "gl" if _GLX.is_export() else _GLX.CHOOSER.pick(key); t0 = _GLX.now_ms()
+    pick = "gl" if (_GLX.is_export() or _POL.force_gl() or any(t in _GPU_LOOK for t, _ in items[:n])) else _GLX.CHOOSER.pick(key); t0 = _GLX.now_ms()          # GPU required: no CPU/GPU contest
     if pick == "gl":
+        _t_all0 = time.perf_counter()
+        _g = _DS.gpu_begin()
         try: out = _GLX.execute(img, plan)
         except Exception as ex: _GLX.fail("drawing failed: %s" % (ex,)); return None
+        finally: _DS.gpu_end(_g)
+        _gpu_ms = (time.perf_counter() - _g) * 1000.0
+        _tot_ms = max(1e-4, (time.perf_counter() - _t_all0) * 1000.0)
+        _per_ms = _tot_ms / max(1, n); _per_gpu = min(_per_ms, _gpu_ms / max(1, n))
+        _gp = 100.0 * _per_gpu / max(1e-6, _per_ms)
+        for _j in idx[:n]: _DS.note_detail(fx[_j], "GPU", _per_ms, 100.0 - _gp, _gp)
         _GLX.CHOOSER.report(key, "gl", _GLX.now_ms() - t0); return out, end
     out = img
     for j in range(i, end):
@@ -851,10 +887,10 @@ def fx_spin_blur(img, p, ctx):
     pm, a = _premul(img)
     acc   = np.zeros_like(pm); acca = np.zeros_like(a)
     for i in range(steps):
-        ang = math.radians(angle_deg * i / max(1, steps - 1))
+        ang = math.radians(angle_deg * (i / max(1, steps - 1) - 0.5))       # centred, like the fast and GPU versions
         cos_a, sin_a = math.cos(ang), math.sin(ang)
         M = np.array([[cos_a, -sin_a, ocx - ocx * cos_a + ocy * sin_a],
-                      [sin_a,  cos_a, ocy - ocx * sin_a - ocy * cos_a + ocy]], np.float32)
+                      [sin_a,  cos_a, ocy - ocx * sin_a - ocy * cos_a]], np.float32)
         acc  += cv2.warpAffine(pm, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         acca += cv2.warpAffine(a,  M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
     return _unpremul(acc / steps, acca / steps)
@@ -1356,3 +1392,17 @@ try:
     _fastfx.install(FX); _lane_ok = _fastfx.lane_ok
 except Exception as _ex:
     print("[effects] fast effects not installed:", _ex)
+
+
+# ── Text effects ── they change the letters' outline, so render_text does the work; the picture pass leaves the image alone.
+TEXT_FX = {"text_spacing": "tspace", "text_slant": "tskew", "text_curve": "tcurve"}
+for _t, _title, _label, _d, _lo, _hi, _help in (
+        ("text_spacing", "Letter spacing", "Spacing (px)", 20, -50, 200, "Space between the letters."),
+        ("text_slant", "Slant", "Angle °", 15, -45, 45, "Leans the letters."),
+        ("text_curve", "Curve", "Bend °", 120, -360, 360, "Bends the text into an arc.")):
+    register(_t, "Text", _title, [("amount", _label, "float", _d, _lo, _hi)], lambda img, p, ctx: img, help=_help, kw="text")
+
+
+from . import textfx as _textfx
+for _t, (_title, _params, _help) in _textfx.SPECS.items():
+    register(_t, "Text", _title, _params, lambda img, p, ctx: img, help=_help, kw="text")

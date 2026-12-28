@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"x": 70, "y": 35, "size": 60, "amount": 110, "streak": 80, "ghosts": 75, "drift": 3},
+    {"amount": 0}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 40, "size": 18, "speed": 1.5, "mode": "add", "opacity": 80, "seed": 4},
+    {"opacity": 0}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 80, "tinted": true, "color": "#ff44aa", "seed": 5},
+    {"amount": 0}
+  ]
+}

@@ -1,5 +1,6 @@
 """Auto adjust window for the noise filters: the loudness of the clip is drawn over time and one horizontal line says
 how loud the noise is. Drag the line up and down (everything under it is noise) and press Apply: the filter is set to match."""
+from .groupmod import apply_label
 from ..shared.deps import *
 from ..shared.core import *
 from ..shared.ui import *
@@ -54,7 +55,7 @@ class NoiseDialog(QDialog):
                       "everything above it is sound you want to keep. MiniCut then sets the filter to fit.", True, 12); intro.setWordWrap(True); v.addWidget(intro)
         self.graph = NoiseGraph(self.db, thr); v.addWidget(self.graph); self.info = QLabel(""); self.info.setStyleSheet("color:#ececf1;font-size:12px;"); self.info.setWordWrap(True); v.addWidget(self.info)
         row = QHBoxLayout(); row.addStretch(); self.auto = Btn("Guess it", None, "soft", "Put the line where the quiet parts of the clip are", lambda: self.graph.setThr(guess_noise_db(self.db)))
-        cancel = Btn("Cancel", None, "soft", "", self.reject); ok = Btn("Apply", None, "accent", "Set the filter", self.accept); [row.addWidget(b) for b in (self.auto, cancel, ok)]; v.addLayout(row)
+        cancel = Btn("Cancel", None, "soft", "", self.reject); ok = Btn(apply_label(parent.window(), "Apply"), None, "accent", "Set the filter", self.accept); [row.addWidget(b) for b in (self.auto, cancel, ok)]; v.addLayout(row)
         self.graph.moved.connect(self._refresh); self._refresh(thr)
     def _refresh(self, thr):
         an = analyze(self.mono, self.db, thr); self.an = an; self.params = auto_params(self.etype, thr, an); P = self.params

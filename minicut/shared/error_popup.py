@@ -132,6 +132,9 @@ class ErrorPresenter(QObject):
             if k in self.quiet and event not in ("new", "trip"): return               # cleared and still going on: stay quiet
             if event in ("new", "trip"): self.quiet.discard(k)
             self.entries[k] = d
+            if d["severity"] == _errors.FATAL:                                          # critical: the card turns red
+                try: self.card.setStyleSheet(QSS.replace("#d9a441", "#e53030").replace("rgba(34,36,42,238)", "rgba(60,16,16,245)"))
+                except Exception: pass
             if not self.poll.isActive(): self.poll.start()
             if d["severity"] != _errors.MINOR and event in ("new", "trip", "fix"):    # something new, or what MiniCut does about it changed
                 self.last_major = k

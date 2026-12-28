@@ -29,7 +29,7 @@ class CurveBox(QFrame):
         self.setStyleSheet("QFrame#CurveBox{background:#202024;border:1px solid #2c2c33;border-radius:10px}")
         v = QVBoxLayout(self); v.setContentsMargins(8, 6, 8, 8); v.setSpacing(6)
         head = QHBoxLayout(); head.setSpacing(6); t = label("Motion curve", False, 12); head.addWidget(t); self.info = label("Select keys to edit their curve", True, 11); self.info.setWordWrap(False); head.addWidget(self.info, 1)
-        head.addWidget(Btn("All keys", "layers", "ghost", "Copy this curve to every keyframe of this animation", self.apply_all, h=24)); head.addWidget(Btn("Save", "save", "ghost", "Keep this curve as a preset of your own (shared with the main program)", self.save_preset, h=24)); v.addLayout(head)
+        head.addWidget(Btn("All keys", "all_keys", "ghost", "Copy this curve to every keyframe of this animation", self.apply_all, h=24)); head.addWidget(Btn("Save", "save", "ghost", "Keep this curve as a preset of your own (shared with the main program)", self.save_preset, h=24)); v.addLayout(head)
         self.ed = _CurveEdit(); self.ed.setMinimumHeight(92); self.ed.changed.connect(self._edited); self.ed.released.connect(self._released); v.addWidget(self.ed, 1)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setFrameShape(QFrame.NoFrame); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.scroll.setFixedHeight(self.TILE_H + 14)
         self.row = QWidget(); self.rl = QHBoxLayout(self.row); self.rl.setContentsMargins(0, 0, 0, 0); self.rl.setSpacing(6); self.scroll.setWidget(self.row); v.addWidget(self.scroll); self.rebuild()

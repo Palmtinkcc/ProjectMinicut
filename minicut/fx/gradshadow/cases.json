@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"angle": -45, "size": 75, "curve": 2.0, "color": "#110022", "opacity": 90},
+    {"opacity": 0}
+  ]
+}

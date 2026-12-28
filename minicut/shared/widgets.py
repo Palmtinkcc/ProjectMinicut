@@ -24,7 +24,7 @@ class Panel(QFrame):
         ico = {"Media": "photo_library", "Properties": "tune"}.get(title, "")
         if ico: self.head.addWidget(icon_label(ico, "#8e8e9b", 18))
         if title and title != "Player":
-            lbl = QLabel({"Properties": "Properties"}.get(title, title)); lbl.setObjectName("PanelTitle"); lbl.setStyleSheet("color:#c9c9d3;font-weight:700;font-size:13px;"); self.head.addWidget(lbl)
+            lbl = QLabel(_stylize_rich({"Properties": "Properties"}.get(title, title), "title", hero=False)); lbl.setTextFormat(Qt.RichText); lbl.setObjectName("PanelTitle"); lbl.setStyleSheet("background:transparent;border:none;"); self.head.addWidget(lbl)
         self.head.addStretch(); lay.addLayout(self.head); self.body = lay
         self.setMinimumSize(1, 1)
 
@@ -58,7 +58,7 @@ class AnimatedDialog(QDialog):
         sh = QGraphicsDropShadowEffect(self.card); sh.setBlurRadius(32); sh.setColor(QColor(0, 0, 0, 170)); sh.setOffset(0, 6)
         self.card.setGraphicsEffect(sh)
         lay = QVBoxLayout(self.card); lay.setContentsMargins(18, 12, 18, 16); lay.setSpacing(10)
-        head = QHBoxLayout(); t = QLabel(title); t.setObjectName("H2"); head.addWidget(t); head.addStretch()
+        head = QHBoxLayout(); t = QLabel(_stylize_rich(title, "title", hero=False)); t.setTextFormat(Qt.RichText); t.setObjectName("H2"); head.addWidget(t); head.addStretch()
         x = tool("", "Close", self.reject, icon="close", isize=14); x.setObjectName("WinClose"); head.addWidget(x); lay.addLayout(head)
         self.body = QVBoxLayout(); self.body.setSpacing(10); lay.addLayout(self.body)
     def mousePressEvent(self, e):
@@ -77,25 +77,156 @@ class AnimatedDialog(QDialog):
         a.finished.connect(lambda: QDialog.done(self, r)); a.start(); self._close_anim = a
 
 
-def ask(parent, title, text, buttons=("OK", "Cancel")):
-    d = AnimatedDialog(parent, title, 380); lbl = QLabel(text); lbl.setWordWrap(True); d.body.addWidget(lbl)
-    row = QHBoxLayout(); row.addStretch(); d.choice = None
+_ANIM_CACHE = {}
+
+
+def _load_anim_frames(kind, size=96):
+    key = (kind, size)
+    if key in _ANIM_CACHE: return _ANIM_CACHE[key]
+    fname = "Ask.mkv" if kind == "ask" else "Caltion.mkv"
+    path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", fname)
+    frames, fps = [], 60.0
+    try:
+        import cv2
+        cap = cv2.VideoCapture(path)
+        if cap.isOpened():
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 60.0)
+            while True:
+                ok, f = cap.read()
+                if not ok: break
+                if f.shape[1] != size or f.shape[0] != size:
+                    f = cv2.resize(f, (size, size), interpolation=cv2.INTER_AREA)
+                mx = f.max(axis=2).astype(np.float32)
+                a = np.clip((mx - 4.0) * (255.0 / 28.0), 0.0, 255.0)
+                bgra = np.empty((size, size, 4), np.uint8)
+                bgra[..., :3] = f
+                bgra[..., 3] = a.astype(np.uint8)
+                frames.append(QImage(bgra.data, size, size, size * 4, QImage.Format_ARGB32).copy())
+            cap.release()
+    except Exception:
+        pass
+    _ANIM_CACHE[key] = (frames, max(10.0, min(120.0, fps)))
+    return _ANIM_CACHE[key]
+
+
+class _AnimBadge(QWidget):
+    """Plays Ask.mkv or Caltion.mkv once at native FPS and freezes on the last frame."""
+    def __init__(self, kind="ask", size=92):
+        super().__init__(); self.setFixedSize(size, size)
+        self._frames, fps = _load_anim_frames(kind, size)
+        self._idx = 0
+        self._timer = QTimer(self); self._timer.setInterval(max(10, int(round(1000.0 / fps))))
+        self._timer.timeout.connect(self._step)
+        if len(self._frames) > 1: self._timer.start()
+    def _step(self):
+        if self._idx + 1 < len(self._frames):
+            self._idx += 1; self.update()
+        else:
+            self._timer.stop()
+    def paintEvent(self, e):
+        if not self._frames: return
+        p = QPainter(self); p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawImage(self.rect(), self._frames[min(self._idx, len(self._frames) - 1)])
+
+
+def _stylize_rich(text, kind="ask", hero=True):
+    """Playful multi-color typography matching the user's After mockup (Cyan -> White -> Pink/Coral)."""
+    import html
+    s = str(text or "").strip()
+    if not s: return ""
+    lines = s.splitlines()
+    first = lines[0].strip()
+    words = first.split()
+    acc = UI.get("ui_accent", "#22d3ee")
+    tail_col = "#fb7185" if kind == "caution" else "#ec4899"
+    sz1 = 19 if hero else 14
+    sz2 = 14 if hero else 13
+    sz3 = 17 if hero else 14
+    if len(words) >= 4:
+        split = len(words) - 2
+        p1 = html.escape(words[0])
+        p2 = html.escape(" ".join(words[1:split]))
+        p3 = html.escape(" ".join(words[split:]))
+        head_html = (f"<span style='color:{acc};font-size:{sz1}px;font-weight:800'>{p1}</span> "
+                     f"<span style='color:#eef2f8;font-size:{sz2}px;font-weight:700'>{p2}</span> "
+                     f"<span style='color:{tail_col};font-size:{sz3}px;font-weight:800'>{p3}</span>")
+    elif len(words) == 3:
+        head_html = (f"<span style='color:{acc};font-size:{sz1}px;font-weight:800'>{html.escape(words[0])}</span> "
+                     f"<span style='color:#eef2f8;font-size:{sz2}px;font-weight:700'>{html.escape(words[1])}</span> "
+                     f"<span style='color:{tail_col};font-size:{sz3}px;font-weight:800'>{html.escape(words[2])}</span>")
+    elif len(words) == 2:
+        c2 = tail_col if kind in ("ask", "caution") else "#eef2f8"
+        head_html = (f"<span style='color:{acc};font-size:{sz1}px;font-weight:800'>{html.escape(words[0])}</span> "
+                     f"<span style='color:{c2};font-size:{sz3}px;font-weight:800'>{html.escape(words[1])}</span>")
+    else:
+        col = tail_col if kind == "caution" else acc if hero else "#eef2f8"
+        head_html = f"<span style='color:{col};font-size:{sz1 if hero else sz2}px;font-weight:800'>{html.escape(first)}</span>"
+    if len(lines) > 1:
+        rest = "<br>".join(html.escape(ln) for ln in lines[1:])
+        return f"{head_html}<div style='color:#b8c4da;font-size:12px;margin-top:4px'>{rest}</div>"
+    return head_html
+
+
+def ask(parent, title, text, buttons=("OK", "Cancel"), kind="ask"):
+    d = AnimatedDialog(parent, title, 450)
+    top = QHBoxLayout(); top.setSpacing(14)
+    top.addWidget(_AnimBadge(kind, 112), 0, Qt.AlignVCenter)
+    lbl = QLabel(_stylize_rich(text, kind, hero=True)); lbl.setTextFormat(Qt.RichText); lbl.setWordWrap(True); top.addWidget(lbl, 1, Qt.AlignVCenter)
+    d.body.addLayout(top)
+    row = QHBoxLayout(); row.setSpacing(8); row.addStretch(); d.choice = None
     for i, b in enumerate(buttons):
-        btn = QPushButton(b)
-        if i == 0: btn.setObjectName("Accent")
+        btn = Btn(b, kind="accent" if i == 0 else "soft", h=32)
         btn.clicked.connect(lambda _=False, b=b: (setattr(d, "choice", b), d.accept())); row.addWidget(btn)
     d.body.addLayout(row); d.exec(); return d.choice
 
 
+_STD_BTNS = [
+    (QMessageBox.Yes, "Yes"),
+    (QMessageBox.Save, "Save"),
+    (QMessageBox.Ok, "OK"),
+    (QMessageBox.Discard, "Discard"),
+    (QMessageBox.No, "No"),
+    (QMessageBox.Close, "Close"),
+    (QMessageBox.Cancel, "Cancel"),
+]
+
+
+def _anim_msgbox(kind, parent, title, text, buttons=QMessageBox.Ok, default=QMessageBox.NoButton):
+    btns = [(flag, lab) for flag, lab in _STD_BTNS if buttons & flag]
+    if not btns: btns = [(QMessageBox.Ok, "OK")]
+    d = AnimatedDialog(parent, title, 460)
+    top = QHBoxLayout(); top.setSpacing(14)
+    top.addWidget(_AnimBadge(kind, 112), 0, Qt.AlignVCenter)
+    lbl = QLabel(_stylize_rich(text, kind, hero=True)); lbl.setTextFormat(Qt.RichText); lbl.setWordWrap(True); top.addWidget(lbl, 1, Qt.AlignVCenter)
+    d.body.addLayout(top)
+    row = QHBoxLayout(); row.setSpacing(8); row.addStretch(); d._picked = btns[-1][0]
+    for i, (flag, lab) in enumerate(btns):
+        is_def = flag == default or (default == QMessageBox.NoButton and i == 0)
+        btn = Btn(lab, kind="accent" if is_def else "soft", h=32)
+        btn.clicked.connect(lambda _=False, fl=flag: (setattr(d, "_picked", fl), d.accept()))
+        row.addWidget(btn)
+    d.body.addLayout(row); d.exec(); return d._picked
+
+
+def install_anim_dialogs():
+    QMessageBox.warning = staticmethod(lambda p, t, s, b=QMessageBox.Ok, d=QMessageBox.NoButton: _anim_msgbox("caution", p, t, s, b, d))
+    QMessageBox.critical = staticmethod(lambda p, t, s, b=QMessageBox.Ok, d=QMessageBox.NoButton: _anim_msgbox("caution", p, t, s, b, d))
+    QMessageBox.question = staticmethod(lambda p, t, s, b=QMessageBox.Yes | QMessageBox.No, d=QMessageBox.NoButton: _anim_msgbox("ask", p, t, s, b, d))
+    QMessageBox.information = staticmethod(lambda p, t, s, b=QMessageBox.Ok, d=QMessageBox.NoButton: _anim_msgbox("ask", p, t, s, b, d))
+
+
+install_anim_dialogs()
+
+
 class Toast(QLabel):
     def __init__(self, parent):
-        super().__init__(parent); self.setObjectName("Toast"); self.hide()
+        super().__init__(parent); self.setObjectName("Toast"); self.setTextFormat(Qt.RichText); self.hide()
         self.eff = QGraphicsOpacityEffect(self); self.setGraphicsEffect(self.eff)
         self.anim = QPropertyAnimation(self.eff, b"opacity", self); self.anim.setDuration(220)
         self.anim.finished.connect(lambda: self.hide() if self.eff.opacity() < 0.05 else None)
         self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.timeout.connect(self._out)
     def show_msg(self, text, ms=1800):
-        self.setText(text); self.adjustSize(); p = self.parent()
+        self.setText(_stylize_rich(text, "ask", hero=False)); self.adjustSize(); p = self.parent()
         self.move((p.width() - self.width()) // 2, p.height() - self.height() - 30); self.raise_(); self.show()
         self.anim.stop(); self.anim.setStartValue(self.eff.opacity() if self.isVisible() else 0.0); self.anim.setEndValue(1.0); self.anim.start()
         self.timer.start(ms)
@@ -301,7 +432,8 @@ class ColorButton(QPushButton):
     def paintEvent(self, e):   # วาดเอง ไม่ใช้ stylesheet จึงไม่ลามไปที่ widget ลูก
         p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         p.setPen(QPen(QColor("#ffffff" if self.underMouse() else "#4a4a52"), 1)); p.setBrush(QColor(self.c))
-        p.drawRoundedRect(r, 5, 5)
+        rad = min(float(UI.get("ui_radius", 16)), r.height() / 2.0)
+        p.drawRoundedRect(r, rad, rad)
     def pick(self): open_color_popup(self, self.c, self._live, self._picked)
     def _live(self, c): self.c = c; self.update()
     def _picked(self, c): self.set(c); self.changed.emit(c)
@@ -371,9 +503,9 @@ class CurveEditor(QWidget):
 
 
 class EaseEditor(QWidget):
-    changed = Signal(list)
+    changed = Signal(object)
     def __init__(self):
-        super().__init__(); self.e = [0, 0, 1, 1]; self.drag = None; self.setMinimumHeight(180)
+        super().__init__(); self.e = [0, 0, 1, 1]; self.drag = None; self.color = None; self.setMinimumHeight(190)
         self._ph = 0.0; self._last_step = None
         try:
             _hz = max(30, min(360, int(QApplication.primaryScreen().refreshRate() or 60)))
@@ -385,64 +517,150 @@ class EaseEditor(QWidget):
         now = _t.monotonic()
         dt = (now - self._last_step) if self._last_step is not None else 0.016
         self._last_step = now
-        # ~0.9 s per cycle; 0.12 s pause at each end
-        self._ph = (self._ph + dt / 0.90) % 1.0
+        self._ph = (self._ph + dt / 1.10) % 1.0
         self.update()
 
-    def set_e(self, e): self.e = list(e); self.update()
+    def set_e(self, e):
+        self.e = copy.deepcopy(e) if isinstance(e, dict) else list(e)
+        self.update()
+    def mode(self): return self.e.get("mode", "bezier") if isinstance(self.e, dict) else "bezier"
     def area(self): return QRectF(self.rect()).adjusted(18, 14, -18, -34)
     def m(self, x, y): a = self.area(); return QPointF(a.left() + x * a.width(), a.bottom() - (y + .4) / 1.8 * a.height())
     def um(self, p):
         a = self.area()
-        return min(1, max(0, (p.x() - a.left()) / a.width())), min(1.4, max(-.4, (a.bottom() - p.y()) / a.height() * 1.8 - .4))
+        return min(1.0, max(0.0, (p.x() - a.left()) / max(1.0, a.width()))), min(1.4, max(-.4, (a.bottom() - p.y()) / max(1.0, a.height()) * 1.8 - .4))
     def showEvent(self, ev): self._last_step = None; self._tm.start()
     def hideEvent(self, ev): self._tm.stop()
 
-    @staticmethod
-    def _solve_t(k, x1, x2):
-        """Binary-search for Bézier parameter t where B_x(t) ≈ k. 20 iterations ≈ 1e-6 precision."""
-        lo, hi = 0.0, 1.0
-        for _ in range(20):
-            mid = (lo + hi) * 0.5
-            bx = 3*(1-mid)**2*mid*x1 + 3*(1-mid)*mid**2*x2 + mid**3
-            if bx < k: lo = mid
-            else: hi = mid
-        return (lo + hi) * 0.5
+    def _handles(self):
+        """Return interactive yellow handle positions [(QPointF, tag)] for current curve mode."""
+        m = self.mode()
+        if m == "bezier":
+            x1, y1, x2, y2 = self.e
+            return [(self.m(x1, y1), 0), (self.m(x2, y2), 1)]
+        if m == "bounce":
+            b = float(self.e.get("bounces", 4))
+            dec = float(self.e.get("decay", 0.52))
+            hx = min(0.95, max(0.08, (b - 1.0) / 11.0))
+            return [(self.m(hx, dec), 0)]
+        if m == "elastic":
+            fr = float(self.e.get("freq", 3.0))
+            amp = float(self.e.get("amp", 1.0))
+            hx = min(0.95, max(0.08, (fr - 1.0) / 7.0))
+            return [(self.m(hx, min(1.35, max(0.15, amp))), 0)]
+        if m == "cycle":
+            cyc = max(0.5, float(self.e.get("cycles", 3.0)))
+            ce = self.e.get("e", [0.42, 0.0, 0.58, 1.0])
+            span = 1.0 / max(1.0, cyc * (2.0 if self.e.get("wave", "pingpong") == "pingpong" else 1.0))
+            return [(self.m(ce[0] * span, ce[1]), 0), (self.m(ce[2] * span, ce[3]), 1)]
+        if m == "step":
+            st = float(self.e.get("steps", 4))
+            hx = min(0.95, max(0.05, (st - 1.0) / 15.0))
+            return [(self.m(hx, 0.5), 0)]
+        if m == "free":
+            pts = self.e.get("pts", [[0.0, 0.0], [1.0, 1.0]])
+            return [(self.m(p[0], p[1]), i) for i, p in enumerate(pts)]
+        return []
 
     def paintEvent(self, ev):
-        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); box = QRectF(self.rect()).adjusted(2, 2, -2, -2); acc = QColor(UI["ui_accent"])
-        p.setPen(QPen(QColor("#2c2c33"), 1)); p.setBrush(QColor("#17171b")); p.drawRoundedRect(box, 12, 12)
-        p.setPen(QPen(QColor("#2a2a31"), 1))
-        for i in range(1, 4): p.drawLine(self.m(i / 4, -.4), self.m(i / 4, 1.0))
-        p.setPen(QPen(QColor("#3a3a44"), 1, Qt.DashLine)); p.setBrush(Qt.NoBrush); p.drawRect(QRectF(self.m(0, 1), self.m(1, 0)))
-        x1, y1, x2, y2 = self.e; a, b, c, d = self.m(0, 0), self.m(x1, y1), self.m(x2, y2), self.m(1, 1)
-        path = QPainterPath(a); path.cubicTo(b, c, d)
+        from .core import bezier_ease
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); box = QRectF(self.rect()).adjusted(2, 2, -2, -2); acc = QColor(self.color or UI["ui_accent"])
+        if not self.isEnabled(): p.setOpacity(0.35)
+        p.setPen(QPen(QColor("#2c2c33"), 1)); p.setBrush(QColor("#111116")); p.drawRoundedRect(box, 12, 12)
+        p.setPen(QPen(QColor("#23232b"), 1))
+        for i in range(1, 4): p.drawLine(self.m(i / 4, -.4), self.m(i / 4, 1.4))
+        p.drawLine(self.m(0, 0.5), self.m(1, 0.5))
+        p.setPen(QPen(QColor("#2f2f39"), 1, Qt.DashLine)); p.drawLine(self.m(0, 0), self.m(1, 1)); p.drawLine(self.m(0, 1), self.m(1, 0))
+        p.setPen(QPen(QColor("#3a3a46"), 1, Qt.DashLine)); p.setBrush(Qt.NoBrush); p.drawRect(QRectF(self.m(0, 1), self.m(1, 0)))
+
+        # Sample curve across 0..1
+        N = 120
+        pts = [self.m(i / N, bezier_ease(self.e, i / N)) for i in range(N + 1)]
+        path = QPainterPath(pts[0])
+        for pt in pts[1:]: path.lineTo(pt)
         fill = QPainterPath(path); fill.lineTo(self.m(1, 0)); fill.lineTo(self.m(0, 0))
-        g = QLinearGradient(0, self.area().top(), 0, self.area().bottom()); ca = QColor(acc); ca.setAlpha(70); cb = QColor(acc); cb.setAlpha(0)
+        g = QLinearGradient(0, self.area().top(), 0, self.area().bottom()); ca = QColor(acc); ca.setAlpha(65); cb = QColor(acc); cb.setAlpha(0)
         g.setColorAt(0, ca); g.setColorAt(1, cb); p.setPen(Qt.NoPen); p.setBrush(g); p.drawPath(fill)
-        p.setPen(QPen(QColor("#6a6a78"), 1.2)); p.drawLine(a, b); p.drawLine(d, c)
-        p.setPen(QPen(acc, 3, Qt.SolidLine, Qt.RoundCap)); p.setBrush(Qt.NoBrush); p.drawPath(path)
-        for q in (b, c):
-            gl = QColor("#ffd166"); gl.setAlpha(70); p.setPen(Qt.NoPen); p.setBrush(gl); p.drawEllipse(q, 11, 11)
-            p.setBrush(QColor("#ffffff")); p.setPen(QPen(QColor("#ffd166"), 2.4)); p.drawEllipse(q, 5.5, 5.5)
-        # Animated ball with smooth binary-search solver
-        HOLD = 0.12; ph = self._ph
-        k = 0.0 if ph < HOLD else (1.0 if ph > (1.0 - HOLD) else (ph - HOLD) / (1.0 - 2*HOLD))
-        if k <= 0.0: yy = 0.0
-        elif k >= 1.0: yy = 1.0
-        else:
-            u = self._solve_t(k, x1, x2)
-            yy = 3*(1-u)**2*u*y1 + 3*(1-u)*u**2*y2 + u**3
+
+        # Handle guide lines for bezier / cycle
+        m = self.mode()
+        if m == "bezier":
+            x1, y1, x2, y2 = self.e
+            p.setPen(QPen(QColor("#6a6a78"), 1.2)); p.drawLine(self.m(0, 0), self.m(x1, y1)); p.drawLine(self.m(1, 1), self.m(x2, y2))
+        elif m == "cycle":
+            hs = self._handles()
+            cyc = max(0.5, float(self.e.get("cycles", 3.0)))
+            span = 1.0 / max(1.0, cyc * (2.0 if self.e.get("wave", "pingpong") == "pingpong" else 1.0))
+            p.setPen(QPen(QColor("#6a6a78"), 1.1)); p.drawLine(self.m(0, 0), hs[0][0]); p.drawLine(self.m(span, 1), hs[1][0])
+
+        p.setPen(QPen(acc, 2.8, Qt.SolidLine, Qt.RoundCap)); p.setBrush(Qt.NoBrush); p.drawPath(path)
+
+        # Endpoints + interactive yellow handles
+        for ep in (self.m(0, 0), self.m(1, 1)):
+            p.setPen(QPen(QColor("#d0d0dc"), 1.5)); p.setBrush(QColor("#ffffff")); p.drawEllipse(ep, 4.0, 4.0)
+        for q, _tag in self._handles():
+            gl = QColor("#ffd166"); gl.setAlpha(70); p.setPen(Qt.NoPen); p.setBrush(gl); p.drawEllipse(q, 10, 10)
+            p.setBrush(QColor("#ffffff")); p.setPen(QPen(QColor("#ffd166"), 2.3)); p.drawEllipse(q, 5.0, 5.0)
+
+        # Animated ball
+        HOLD = 0.10; ph = self._ph
+        k = 0.0 if ph < HOLD else (1.0 if ph > (1.0 - HOLD) else (ph - HOLD) / (1.0 - 2 * HOLD))
+        yy = bezier_ease(self.e, k)
         tr = QRectF(box.left() + 16, box.bottom() - 15, box.width() - 32, 4)
         p.setPen(Qt.NoPen); p.setBrush(QColor("#2c2c33")); p.drawRoundedRect(tr, 2, 2)
         p.setBrush(acc); p.drawEllipse(QPointF(tr.left() + _clamp_f(yy) * tr.width(), tr.center().y()), 6, 6)
 
     def mousePressEvent(self, e):
-        pos = e.position(); x1, y1, x2, y2 = self.e
-        for i, q in enumerate((self.m(x1, y1), self.m(x2, y2))):
-            if math.hypot(q.x() - pos.x(), q.y() - pos.y()) < 12: self.drag = i
+        if not self.isEnabled(): return
+        pos = e.position()
+        hs = self._handles()
+        if hs:
+            d, tag = min((math.hypot(q.x() - pos.x(), q.y() - pos.y()), tag) for q, tag in hs)
+            if d < 18:
+                if e.button() == Qt.RightButton and self.mode() == "free":
+                    pts = self.e.get("pts", [])
+                    if 0 < tag < len(pts) - 1:
+                        pts.pop(tag); self.update(); self.changed.emit(copy.deepcopy(self.e))
+                    return
+                self.drag = tag; return
+        if e.button() == Qt.LeftButton and self.mode() == "free":
+            x, y = self.um(pos)
+            pts = self.e.setdefault("pts", [[0.0, 0.0], [1.0, 1.0]])
+            pts.append([round(x, 3), round(y, 3)])
+            pts.sort(key=lambda pt: pt[0])
+            self.drag = next((i for i, pt in enumerate(pts) if abs(pt[0] - round(x, 3)) < 1e-4 and abs(pt[1] - round(y, 3)) < 1e-4), None)
+            self.update(); self.changed.emit(copy.deepcopy(self.e))
+
     def mouseMoveEvent(self, e):
         if self.drag is None: return
-        x, y = self.um(e.position()); self.e[self.drag * 2] = round(x, 3); self.e[self.drag * 2 + 1] = round(y, 3)
-        self.update(); self.changed.emit(list(self.e))
+        x, y = self.um(e.position())
+        m = self.mode()
+        if m == "bezier":
+            self.e[self.drag * 2] = round(x, 3); self.e[self.drag * 2 + 1] = round(y, 3)
+        elif m == "bounce":
+            self.e["bounces"] = max(1, min(12, int(round(1.0 + x * 11.0))))
+            self.e["decay"] = round(min(0.95, max(0.15, y)), 2)
+        elif m == "elastic":
+            self.e["freq"] = round(max(1.0, min(8.0, 1.0 + x * 7.0)), 1)
+            self.e["amp"] = round(min(1.5, max(0.2, y)), 2)
+        elif m == "cycle":
+            cyc = max(0.5, float(self.e.get("cycles", 3.0)))
+            span = 1.0 / max(1.0, cyc * (2.0 if self.e.get("wave", "pingpong") == "pingpong" else 1.0))
+            ce = list(self.e.get("e", [0.42, 0.0, 0.58, 1.0]))
+            ce[self.drag * 2] = round(min(1.0, max(0.0, x / max(1e-4, span))), 3)
+            ce[self.drag * 2 + 1] = round(y, 3)
+            self.e["e"] = ce
+        elif m == "step":
+            self.e["steps"] = max(1, min(16, int(round(1.0 + x * 15.0))))
+        elif m == "free":
+            pts = self.e.get("pts", [[0.0, 0.0], [1.0, 1.0]])
+            i = self.drag
+            if 0 <= i < len(pts):
+                if i == 0: pts[0] = [0.0, round(y, 3)]
+                elif i == len(pts) - 1: pts[-1] = [1.0, round(y, 3)]
+                else:
+                    lo = pts[i - 1][0] + 0.01; hi = pts[i + 1][0] - 0.01
+                    pts[i] = [round(min(hi, max(lo, x)), 3), round(y, 3)]
+        self.update(); self.changed.emit(copy.deepcopy(self.e) if isinstance(self.e, dict) else list(self.e))
+
     def mouseReleaseEvent(self, e): self.drag = None

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 65, "dir": "bowl"},
+    {"amount": -40, "dir": "arch"}
+  ]
+}

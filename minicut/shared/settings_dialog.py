@@ -96,6 +96,8 @@ class SettingsDialog(AnimatedDialog):
         self.hwdec = QCheckBox("GPU video decode (each file is checked against the CPU decoder; falls back to CPU)"); self.hwdec.setChecked(bool(s["hw_decode"]))
         self.showfps = QCheckBox("Show FPS on the preview"); self.showfps.setChecked(bool(s["show_fps"]))
         self.showfps.setToolTip("Shows the FPS and how many milliseconds each frame takes to build, in the top-left corner of the preview.")
+        self.show_frame_detail = QCheckBox("Show Frame detail"); self.show_frame_detail.setChecked(bool(s["show_frame_detail"]))
+        self.show_frame_detail.setToolTip("Shows detailed frame build info on the preview: frame resolution, frame draw time, and each effect's draw time and CPU/GPU share.")
         self.split_box = QComboBox(); self.split_box.addItem("The new piece (right side)", "new"); self.split_box.addItem("The original piece (left side)", "original"); self.split_box.setCurrentIndex(1 if s["after_split"] == "original" else 0)
         self.split_box.setToolTip("Which piece stays selected (and gets deleted by Delete) right after you split a clip.")
         self.build_pv = QCheckBox("Show Frame build Preview"); self.build_pv.setChecked(bool(s["show_build_preview"]))
@@ -177,20 +179,20 @@ class SettingsDialog(AnimatedDialog):
         P = PG_GRAPHIC; vl = self._pages[P]
         top = QWidget(); th = QHBoxLayout(top); th.setContentsMargins(0, 0, 0, 0); th.setSpacing(10)
         self.gpu_card = HwCard("gpu", "Reading ..."); self.cpu_card = HwCard("cpu", "Reading ..."); th.addWidget(self.gpu_card, 1); th.addWidget(self.cpu_card, 1); vl.addWidget(top)
-        c, f = self.sec(P, "Rendering API", "effects")
+        c, f = self.sec(P, "Rendering API", "gfx_api")
         self.row(P, c, f, "API", self.api_box); self.row(P, c, f, "", self.force_cb)
         tb = QPushButton("Test API compatibility"); tb.clicked.connect(self.test_gpu); ub = QPushButton("Use this API"); ub.setObjectName("Accent"); ub.clicked.connect(self.use_api)
         w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.addWidget(tb); h.addStretch(1); h.addWidget(ub); self.row(P, c, f, "", w, "test api compatibility use this api")
         self.row(P, c, f, "Status", self.gpu_lbl)
-        c, f = self.sec(P, "Optimize for this computer", "adjust")
+        c, f = self.sec(P, "Optimize for this computer", "optimize")
         self.sum_lbl = QLabel(""); self.sum_lbl.setStyleSheet("background:#242424;border-radius:10px;padding:10px;color:#e6e6e6;"); self.sum_lbl.setTextFormat(Qt.RichText); c.body.addWidget(self.sum_lbl)
         self._show_summary(self._current_lines(), "Current settings")
         self.opt_note = QLabel(""); self.opt_note.setObjectName("Dim"); self.opt_note.setWordWrap(True); c.body.addWidget(self.opt_note)
         ob = QPushButton("Optimize for me"); ob.clicked.connect(self.optimize); self.use_btn = QPushButton("Use this Setting"); self.use_btn.setObjectName("Accent"); self.use_btn.setEnabled(False); self.use_btn.clicked.connect(self.use_recommended)
         h = QHBoxLayout(); h.addWidget(ob); h.addStretch(1); h.addWidget(self.use_btn); c.body.addLayout(h)
-        c, f = self.sec(P, "Viewport & Preview", "image")
-        for lab, wd in (("Quality", self.q), ("Filter", self.interp), ("Preview FPS", self.fps), ("Frame cache", self.cache), ("Waveform height", self.wave_gain), ("", self.reduce), ("", self.fit_cb), ("", self.adapt), ("", self.showfps)): self.row(P, c, f, lab, wd)
-        c, f = self.sec(P, "GPU & Rendering", "effects")
+        c, f = self.sec(P, "Viewport & Preview", "monitor")
+        for lab, wd in (("Quality", self.q), ("Filter", self.interp), ("Preview FPS", self.fps), ("Frame cache", self.cache), ("Waveform height", self.wave_gain), ("", self.reduce), ("", self.fit_cb), ("", self.adapt), ("", self.showfps), ("", self.show_frame_detail)): self.row(P, c, f, lab, wd)
+        c, f = self.sec(P, "GPU & Rendering", "gpu")
         bake_clear = QPushButton("Clear baked proxies"); bake_clear.clicked.connect(self.clear_bake)
         for lab, wd in (("", self.hwdec), ("", self.bake_cb), ("", self.bake_gb), ("", bake_clear), ("", self.fxadapt), ("Render threads", self.thr_box), ("RAM cache", self.ram_box), ("Max RAM", self.ramlim_box), ("", self.prio_cb)): self.row(P, c, f, lab, wd)
         c, f = self.sec(P, "Recording", "mic"); self.row(P, c, f, "Microphone", self.mic)
@@ -198,7 +200,7 @@ class SettingsDialog(AnimatedDialog):
 
     def _build_storage(self, s):
         P = PG_STORAGE; vl = self._pages[P]
-        c, f = self.sec(P, "Storage information", "folder"); c.body.removeItem(f)
+        c, f = self.sec(P, "Storage information", "storage"); c.body.removeItem(f)
         top = QHBoxLayout(); top.setSpacing(14); self.disk_ring = Ring(86, "#ff3b30", 10); top.addWidget(self.disk_ring)
         self.disk_lbl = QLabel(""); self.disk_lbl.setWordWrap(True); top.addWidget(self.disk_lbl, 1); c.body.addLayout(top)
         grid = QGridLayout(); grid.setHorizontalSpacing(10); grid.setColumnStretch(0, 1); self._stor = []
@@ -235,7 +237,7 @@ class SettingsDialog(AnimatedDialog):
 
     def _build_theme(self, s):
         P = PG_THEME; vl = self._pages[P]
-        c, f = self.sec(P, "Colors", "adjust"); c.body.removeItem(f)
+        c, f = self.sec(P, "Colors", "colors"); c.body.removeItem(f)
         self.th_w = {}
         self.map = ThemeMap(); self.map.picked.connect(self._map_pick); c.body.addWidget(self.map)
         h = QHBoxLayout(); self.pick_lbl = QLabel("Timeline"); h.addWidget(self.pick_lbl); h.addStretch(1); self.pick_btn = ColorButton(UI["tl_bg"]); self.pick_btn.changed.connect(self._map_color); h.addWidget(self.pick_btn); c.body.addLayout(h)
@@ -246,8 +248,11 @@ class SettingsDialog(AnimatedDialog):
         for k, (g, lab, kind, dflt, lo, hi) in THEME_DEFS.items():
             if g != grp: grp = g; card, frm = self.sec(P, g)
             if kind == "int": w = QSpinBox(); w.setRange(lo, hi)
-            elif kind == "float": w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(1); w.setSingleStep(0.5)
+            elif kind == "float": w = QDoubleSpinBox(); w.setRange(lo, hi); w.setDecimals(1); w.setSingleStep(0.1)
             elif kind == "bool": w = QCheckBox()
+            elif kind == "choice":
+                w = QComboBox()
+                for val, lbl in lo: w.addItem(lbl, val)
             else: w = ColorButton(UI[k]); w.changed.connect(lambda _c, _k=k: self._color_changed(_k))
             self.th_w[k] = w; self._set(k, UI[k]); self.row(P, card, frm, lab, w)
         self.map.color_of = lambda k: self.th_w[k].c if k in self.th_w else UI[k]; self.map.update()
@@ -321,11 +326,14 @@ class SettingsDialog(AnimatedDialog):
         w = self.th_w[k]; kind = THEME_DEFS[k][2]
         if kind in ("int", "float"): w.setValue(v)
         elif kind == "bool": w.setChecked(bool(v))
+        elif kind == "choice":
+            i = w.findData(v)
+            if i >= 0: w.setCurrentIndex(i)
         else: w.set(v)
     def _collect(self):
         for k, w in self.th_w.items():
             kind = THEME_DEFS[k][2]
-            UI[k] = (w.value() if kind in ("int", "float") else w.isChecked() if kind == "bool" else w.c)
+            UI[k] = (w.value() if kind in ("int", "float") else w.isChecked() if kind == "bool" else w.currentData() if kind == "choice" else w.c)
     def reset_theme(self):
         for k, v in THEME_DEFS.items(): self._set(k, v[3])
         self.map.update()
@@ -334,6 +342,7 @@ class SettingsDialog(AnimatedDialog):
         try:
             from ..render.nodegraph import refresh_node_cats; refresh_node_cats()
         except Exception: pass
+        self.nav._style(); self.preset_list._style(); self.space_list._style()
         apply_ui(self.app); self._applied = True
     def done(self, r):
         try: self.hw.stop(); self._timer.stop()
@@ -402,7 +411,7 @@ class SettingsDialog(AnimatedDialog):
         s["asset_folder"] = self.asset.text(); s["project_folder"] = self.projf.text() or s["project_folder"]; s["export_folder"] = self.expf.text()
         s["preview_quality"] = self.q.currentData(); s["preview_interp"] = "fast" if self.interp.currentIndex() == 1 else "smooth"
         s["waveform_gain"] = float(self.wave_gain.value()); s["play_reduce"] = self.reduce.isChecked(); s["frame_cache"] = self.cache.value(); CFG["frame_cache"] = self.cache.value()
-        s["preview_fps"] = int(self.fps.currentData()); s["adaptive_preview"] = self.adapt.isChecked(); s["hw_decode"] = self.hwdec.isChecked(); s["show_fps"] = self.showfps.isChecked(); s["show_build_preview"] = self.build_pv.isChecked(); CFG["show_build_preview"] = s["show_build_preview"]; CFG["render_threads"] = int(self.thr_box.currentData())
+        s["preview_fps"] = int(self.fps.currentData()); s["adaptive_preview"] = self.adapt.isChecked(); s["hw_decode"] = self.hwdec.isChecked(); s["show_fps"] = self.showfps.isChecked(); s["show_frame_detail"] = self.show_frame_detail.isChecked(); s["show_build_preview"] = self.build_pv.isChecked(); CFG["show_build_preview"] = s["show_build_preview"]; CFG["render_threads"] = int(self.thr_box.currentData())
         s["bake"] = self.bake_cb.isChecked(); s["fx_adapt"] = self.fxadapt.isChecked(); s["bake_max_gb"] = int(self.bake_gb.currentData()); s["encode_hw"] = self.enc.currentData()
         s["proxy_preview"] = self.proxy_cb.isChecked(); s["proxy_height"] = int(self.p_h.currentData()); s["proxy_quality"] = int(self.p_q.currentData())
         CFG["proxy_height"] = s["proxy_height"]; CFG["proxy_quality"] = s["proxy_quality"]; s["proxy_budget_gb"] = int(self.p_budget.value()); CFG["proxy_budget_gb"] = s["proxy_budget_gb"]

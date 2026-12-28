@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 40, "size": 16, "refract": 90, "speed": 1.5, "seed": 4},
+    {"count": 10, "refract": 0}
+  ]
+}

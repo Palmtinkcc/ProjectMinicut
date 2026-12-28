@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"bursts": 4, "count": 50, "rainbow": false, "mode": "over", "opacity": 80, "seed": 4},
+    {"opacity": 0}
+  ]
+}

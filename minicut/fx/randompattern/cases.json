@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"amount": 75, "cell": 20, "pattern": "stripes", "seed": 4},
+    {"amount": 75, "cell": 20, "pattern": "rows", "seed": 7},
+    {"amount": 80, "cell": 25, "pattern": "blocks", "seed": 9}
+  ]
+}

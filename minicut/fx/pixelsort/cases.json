@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"low": 15, "high": 80, "key": "hue", "direction": "horizontal", "reverse": true},
+    {"low": 30, "high": 90, "key": "red", "direction": "vertical", "reverse": false}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"angle": -240, "radius": 85, "spin": 120, "cx": 40, "cy": 60},
+    {"angle": 0, "spin": 0}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"curve": 70, "lines": 60, "mask": 60, "bloom": 0, "vignette": 60, "flicker": 40},
+    {"curve": 0, "lines": 0, "mask": 0, "bloom": 50, "vignette": 0, "flicker": 0}
+  ]
+}

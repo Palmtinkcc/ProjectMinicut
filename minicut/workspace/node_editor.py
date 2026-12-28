@@ -51,15 +51,31 @@ def node_choices(app, opts):
     return []
 
 
+def _vd_qss():
+    txt = UI.get("vd_nd_text", "#eef2f8")
+    cbg = UI.get("vd_nd_control_bg", "#1c2028")
+    brd = UI.get("vd_nd_border", "#4c566a")
+    acc = UI.get("vd_nd_selected", "#2f7bff")
+    return (
+        f"QLabel{{background:transparent;color:{txt};font-size:11px;}} "
+        f"QDoubleSpinBox,QLineEdit,QComboBox{{background:{cbg};color:{txt};border:1px solid {brd};border-radius:5px;padding:0 5px;}} "
+        f"QCheckBox{{color:{txt};}} QComboBox QAbstractItemView{{background:{cbg};color:{txt};selection-background-color:{acc};selection-color:#ffffff;}}"
+    )
+
+
 class NodeSocket(QGraphicsEllipseItem):
     R = 6
     def __init__(self, node, idx, is_out):
         super().__init__(-self.R, -self.R, 2 * self.R, 2 * self.R, node)
         self.node, self.idx, self.is_out = node, idx, is_out
-        self.setBrush(QColor("#e8efff")); self.setPen(QPen(QColor(UI["ui_panel"]), 2)); self.setZValue(3)
+        self.setBrush(QColor("#e8efff")); self.setPen(QPen(QColor(UI.get("vd_nd_socket_border", "#ffffff")), 1.8)); self.setZValue(3)
         self.setCursor(Qt.CrossCursor); self.setAcceptHoverEvents(True)
-    def hoverEnterEvent(self, e): self.setBrush(QColor(UI["ui_accent"]))
-    def hoverLeaveEvent(self, e): self.setBrush(QColor("#e8efff"))
+    def refresh_theme(self):
+        self.setPen(QPen(QColor(UI.get("vd_nd_socket_border", "#ffffff")), 1.8))
+    def hoverEnterEvent(self, e):
+        self.setScale(1.25); self.setBrush(QColor(UI.get("vd_nd_selected", "#2f7bff")))
+    def hoverLeaveEvent(self, e):
+        self.setScale(1.0); self.setBrush(QColor("#e8efff"))
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton: self.scene().begin_link(self); e.accept()
         else: e.ignore()
@@ -82,7 +98,8 @@ class LinkItem(QGraphicsPathItem):
     def paint(self, p, opt, w=None):
         sel = self.isSelected()
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(UI["ui_accent"] if sel else UI["nd_wire"]), 3 if sel else 2.2)); p.setBrush(Qt.NoBrush); p.drawPath(self.path())
+        col = QColor(UI.get("vd_nd_selected", "#2f7bff") if sel else UI.get("vd_nd_wire", "#9fb3d9"))
+        p.setPen(QPen(col, 3.0 if sel else 2.2, Qt.SolidLine, Qt.RoundCap)); p.setBrush(Qt.NoBrush); p.drawPath(self.path())
 
 
 class NodeItem(QGraphicsItem):
@@ -94,15 +111,14 @@ class NodeItem(QGraphicsItem):
         self._build(); self.setPos(d.get("x", 0), d.get("y", 0))
     def boundingRect(self): return QRectF(-8, -8, self.W + 16, self.H + 16)
     def _spin(self, v, cb):
-        s = NumberField(float(v), -1e6, 1e6, 2, "", "", scrub=0.05).setLight(); s.setFixedSize(72, 20); s.changed.connect(cb); return s
+        s = NumberField(float(v), -1e6, 1e6, 2, "", "", scrub=0.05); s.setFixedSize(72, 20); s.changed.connect(cb); return s
     def _set(self, k, v):
         self.sc.begin_edit(False); self.d["p"][k] = v; self.sc.touched()
         if k == "clip": self.sc._apply_filter()
     def _build(self):
         sp = self.spec; ins, outs = sp["ins"], sp["outs"]; sink = sp["sink"] is not None; rows = max(len(ins), len(outs))
         box = QWidget(); box.setAttribute(Qt.WA_TranslucentBackground)
-        box.setStyleSheet("QLabel{background:transparent;color:#1f2430;} QDoubleSpinBox,QComboBox{background:rgba(255,255,255,170);color:#1f2430;border:1px solid rgba(0,0,0,40);border-radius:5px;}"
-                          "QCheckBox{color:#1f2430;} QComboBox QAbstractItemView{background:#ffffff;color:#1f2430;selection-background-color:#cfd8ea;selection-color:#1f2430;}")
+        box.setStyleSheet(_vd_qss())
         lay = QVBoxLayout(box); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
         for i in range(rows):
             r = QWidget(); r.setFixedSize(self.W, self.ROW); h = QHBoxLayout(r); h.setContentsMargins(12, 2, 12, 2); h.setSpacing(6)
@@ -119,14 +135,14 @@ class NodeItem(QGraphicsItem):
             r = QWidget(); r.setFixedSize(self.W, self.ROW); h = QHBoxLayout(r); h.setContentsMargins(12, 2, 12, 2); h.setSpacing(6)
             h.addWidget(QLabel(label)); cur = self.d["p"].get(key, dflt)
             if kind == "choice":
-                w = ComboBox().setLight(); w.setFixedHeight(20)
+                w = ComboBox(); w.setFixedHeight(20)
                 for val, lab in node_choices(self.sc.app, opts): w.addItem(lab, val)
                 ix = w.findData(cur)
                 if ix < 0: w.addItem("(missing)", cur); ix = w.count() - 1
                 w.setCurrentIndex(ix); w.currentIndexChanged.connect(lambda _, w=w, key=key: self._set(key, w.currentData()))
                 h.addWidget(w, 1)
             elif kind == "bool":
-                w = Toggle("", bool(cur)).setLight(); w.toggled.connect(lambda v, key=key: self._set(key, bool(v))); h.addStretch(); h.addWidget(w)
+                w = Toggle("", bool(cur)); w.toggled.connect(lambda v, key=key: self._set(key, bool(v))); h.addStretch(); h.addWidget(w)
             else:
                 w = self._spin(cur, lambda v, key=key: self._set(key, v)); h.addStretch(); h.addWidget(w)
             lay.addWidget(r)
@@ -140,16 +156,31 @@ class NodeItem(QGraphicsItem):
     def refresh_inputs(self, linked):
         for i, s in enumerate(self.in_spins):
             if s is not None: s.setVisible(i not in linked)
+    def refresh_theme(self):
+        if hasattr(self, "box"): self.box.setStyleSheet(_vd_qss())
+        for s in list(self.in_socks) + list(self.out_socks): s.refresh_theme()
+        self.update()
     def paint(self, p, opt, w=None):
         p.setRenderHint(QPainter.Antialiasing); r = QRectF(0, 0, self.W, self.H); muted = bool(self.d["p"].get("mute"))
-        body = QPainterPath(); body.addRoundedRect(r, 10, 10)
-        base = NODE_CATS.get(self.spec["cat"], "#888888"); col = pastel(base, 0.58); bodyc = pastel(base, 0.80)      # the same colour as the block in the list
-        if muted: col.setAlpha(110); bodyc.setAlpha(110)
-        p.fillPath(body, bodyc); p.setPen(QPen(pastel(base, 0.2), 1.2)); p.setBrush(Qt.NoBrush); p.drawPath(body)
-        p.save(); p.setClipPath(body); p.fillRect(QRectF(0, 0, self.W, self.HEAD), col); p.restore()
-        p.setPen(NODE_INK); f = QFont(p.font()); f.setBold(True); f.setPointSize(max(8, f.pointSize())); p.setFont(f)
-        p.drawText(QRectF(12, 0, self.W - 24, self.HEAD), Qt.AlignVCenter | Qt.AlignLeft, self.spec["title"] + ("  (muted)" if muted else ""))
-        if self.isSelected(): p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(UI["ui_accent"]), 2)); p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 10, 10)
+        rad = float(UI.get("vd_nd_radius", 10))
+        body = QPainterPath(); body.addRoundedRect(r, rad, rad)
+        cat_c = QColor(NODE_CATS.get(self.spec["cat"], "#888888"))
+        body_c = QColor(UI.get("vd_nd_body", "#2b303b"))
+        head_c = QColor(UI.get("vd_nd_header", "#363d4b"))
+        brd_c = QColor(UI.get("vd_nd_border", "#4c566a"))
+        txt_c = QColor(UI.get("vd_nd_text", "#eef2f8"))
+        if muted: body_c.setAlpha(130); head_c.setAlpha(130)
+        p.fillPath(body, body_c)
+        p.save(); p.setClipPath(body)
+        p.fillRect(QRectF(0, 0, self.W, self.HEAD), head_c)
+        p.fillRect(QRectF(0, 0, self.W, 3), cat_c)
+        p.restore()
+        p.setPen(QPen(brd_c, 1.2)); p.setBrush(Qt.NoBrush); p.drawPath(body)
+        p.setPen(txt_c); f = QFont(p.font()); f.setBold(True); f.setPointSize(max(8, f.pointSize())); p.setFont(f)
+        p.drawText(QRectF(12, 2, self.W - 24, self.HEAD - 2), Qt.AlignVCenter | Qt.AlignLeft, self.spec["title"] + ("  (muted)" if muted else ""))
+        if self.isSelected():
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(UI.get("vd_nd_selected", "#2f7bff")), 2.2))
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), rad, rad)
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:
             p = self.pos(); self.d["x"], self.d["y"] = round(p.x(), 1), round(p.y(), 1)
@@ -350,7 +381,7 @@ class NodeView(QGraphicsView):
         s = self.transform().m11()
         if s > 1.4: self.resetTransform(); self.scale(1.4, 1.4); self.centerOn(rect.center())
     def drawBackground(self, p, rect):
-        p.fillRect(rect, QColor(UI["nd_canvas"])); g = 24; col = QColor(UI["nd_grid"]); p.setPen(QPen(col, 1.5))
+        p.fillRect(rect, QColor(UI.get("vd_nd_canvas", "#22262e"))); g = 24; col = QColor(UI.get("vd_nd_grid", "#3c4350")); p.setPen(QPen(col, 1.5))
         x0 = int(math.floor(rect.left() / g)) * g; y0 = int(math.floor(rect.top() / g)) * g
         pts = [QPointF(x, y) for x in range(x0, int(rect.right()) + g, g) for y in range(y0, int(rect.bottom()) + g, g)]
         p.drawPoints(QPolygonF(pts))
@@ -448,12 +479,17 @@ class MediaList(QListWidget):
 
 
 class PaletteDelegate(QStyledItemDelegate):
-    """Draws each block of the list as a pastel rounded tile in its category colour (the stylesheet would hide a plain item background)."""
+    """Rete-styled block item in the Video Node palette."""
     def paint(self, p, opt, idx):
-        p.save(); p.setRenderHint(QPainter.Antialiasing); r = QRectF(opt.rect).adjusted(2, 2, -2, -2); col = QColor(idx.data(Qt.UserRole + 5) or "#888888")
-        if opt.state & QStyle.State_MouseOver: col = col.lighter(108)
-        p.setPen(QPen(NODE_INK, 2) if (opt.state & QStyle.State_Selected) else Qt.NoPen); p.setBrush(col); p.drawRoundedRect(r, 8, 8)
-        f = QFont(p.font()); f.setBold(True); p.setFont(f); p.setPen(NODE_INK); p.drawText(r.adjusted(12, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, idx.data(Qt.DisplayRole)); p.restore()
+        p.save(); p.setRenderHint(QPainter.Antialiasing); r = QRectF(opt.rect).adjusted(2, 2, -2, -2)
+        cat_c = QColor(idx.data(Qt.UserRole + 5) or "#888888")
+        bg = QColor(UI.get("vd_nd_body", "#2b303b"))
+        if opt.state & QStyle.State_MouseOver: bg = bg.lighter(118)
+        brd = QColor(UI.get("vd_nd_selected", "#2f7bff") if (opt.state & QStyle.State_Selected) else UI.get("vd_nd_border", "#4c566a"))
+        p.setPen(QPen(brd, 1.8 if (opt.state & QStyle.State_Selected) else 1.0)); p.setBrush(bg); p.drawRoundedRect(r, 8, 8)
+        p.setPen(Qt.NoPen); p.setBrush(cat_c); p.drawRoundedRect(QRectF(r.left() + 4, r.top() + 5, 4, r.height() - 10), 2, 2)
+        f = QFont(p.font()); f.setBold(True); p.setFont(f); p.setPen(QColor(UI.get("vd_nd_text", "#eef2f8")))
+        p.drawText(r.adjusted(14, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, idx.data(Qt.DisplayRole)); p.restore()
 
 
 class NodePalette(QListWidget):
@@ -462,14 +498,15 @@ class NodePalette(QListWidget):
         super().__init__(); self.setMinimumWidth(170); self.setDragEnabled(True); self.setSpacing(3); self.setFocusPolicy(Qt.NoFocus); self.setItemDelegate(PaletteDelegate(self)); self.setMouseTracking(True)
         for typ, sp in NODE_TYPES.items():
             it = QListWidgetItem(sp["title"]); it.setData(Qt.UserRole, typ); it.setToolTip(sp["cat"])
-            it.setData(Qt.UserRole + 5, pastel(NODE_CATS.get(sp["cat"], "#888888"), 0.58).name()); it.setSizeHint(QSize(0, 34))
+            it.setData(Qt.UserRole + 5, NODE_CATS.get(sp["cat"], "#888888")); it.setSizeHint(QSize(0, 34))
             self.addItem(it)
     def startDrag(self, actions):
         it = self.currentItem(); t = it.data(Qt.UserRole) if it else None
         if not t: return
         md = QMimeData(); md.setText("minicut-node:" + t); dr = QDrag(self); dr.setMimeData(md)
-        sp = NODE_TYPES[t]; pm = QPixmap(150, 30); pm.fill(Qt.transparent); q = QPainter(pm); q.setRenderHint(QPainter.Antialiasing)
-        q.setBrush(pastel(NODE_CATS.get(sp["cat"], "#888888"), 0.58)); q.setPen(Qt.NoPen); q.drawRoundedRect(0, 0, 150, 30, 8, 8); q.setPen(NODE_INK); q.drawText(QRect(10, 0, 135, 30), Qt.AlignVCenter, sp["title"]); q.end()
+        sp = NODE_TYPES[t]; pm = QPixmap(160, 30); pm.fill(Qt.transparent); q = QPainter(pm); q.setRenderHint(QPainter.Antialiasing)
+        q.setBrush(QColor(UI.get("vd_nd_body", "#2b303b"))); q.setPen(QPen(QColor(NODE_CATS.get(sp["cat"], "#888888")), 1.5)); q.drawRoundedRect(0, 0, 160, 30, 8, 8)
+        q.setPen(QColor(UI.get("vd_nd_text", "#eef2f8"))); q.drawText(QRect(10, 0, 140, 30), Qt.AlignVCenter, sp["title"]); q.end()
         dr.setPixmap(pm); dr.setHotSpot(QPoint(20, 15)); dr.exec(Qt.CopyAction)
 
 
@@ -492,6 +529,11 @@ class NodeDock(QWidget):
         self.body = QSplitter(Qt.Horizontal); self.body.setHandleWidth(8); self.body.setChildrenCollapsible(False); self.body.addWidget(self.palette); self.body.addWidget(self.view)
         self.body.setSizes([190, 900]); self.body.setStretchFactor(0, 0); self.body.setStretchFactor(1, 1); root.addWidget(self.body, 1)
         self.timer = QTimer(self); self.timer.setInterval(120); self.timer.timeout.connect(self.sync)
+    def refresh_theme(self):
+        for it in self.scene.items_by_id.values(): it.refresh_theme()
+        for li in self.scene.link_items: li.update()
+        self.palette.viewport().update()
+        self.view.viewport().update()
     # ---- model ----
     def reload(self):
         P = self.app.proj

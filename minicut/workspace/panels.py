@@ -1,14 +1,17 @@
 """Side panels: media list, preview controls, inspector (properties) and the mask editor."""
+from ..render.renderer import text_at
 from ..shared.deps import *
 from ..shared.icons import *
 from ..shared.core import *
 from ..shared.widgets import *
 from ..shared.ui import *
-from .preview_widgets import SoundPreview
+from .preview_widgets import SoundPreview, EffectPicker
 from ..render.renderer import *
 from ..render.renderer import _mask_shape
 from .afx_panel import AudioFxPanel
-from .curve_panel import PresetTile, all_presets
+from .curve_panel import PresetTile, all_presets, curve_mode, curves_equal, favorite_names
+from .keytracks import tracks, segment, prop_color
+from .effects_panel import _fx_key_value
 from .viewport import *
 from .effects_panel import EffectsPanel
 from .viewport_points import set_origin_now
@@ -435,7 +438,29 @@ class MediaList(QListWidget):
     def startDrag(self, actions):
         self._drag_started = True; pm = getattr(self.app, "media", None)
         if pm is not None: pm.sync_preview_selection(True)
-        super().startDrag(actions)
+        items = self.selectedItems()
+        if not items: return
+        dr = QDrag(self); dr.setMimeData(self.mimeData(items))
+        c = pal(); it0 = items[0]; kind = it0.data(Qt.UserRole + 1); name = it0.text()
+        if len(items) > 1: name = f"{name} (+{len(items) - 1})"
+        w, h = 190, 44; pix = QPixmap(w, h); pix.fill(Qt.transparent)
+        p = QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(c["accent"]), 1.8)); p.setBrush(QColor(22, 26, 36, 235))
+        p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), 12, 12)
+        p.drawPixmap(10, 12, svg_pixmap({"video": "video", "image": "image", "gif": "gif", "audio": "audio", "bone2d": "compound"}.get(kind, "audio"), c["accent"], 20))
+        if kind == "audio":
+            pk = self.app.thumbs.wave(it0.data(Qt.UserRole))
+            p.setPen(QPen(QColor(c["accent"]), 1.6, Qt.SolidLine, Qt.RoundCap))
+            for i in range(12):
+                a = (min(1.0, pk[int((i + 0.5) / 12 * len(pk))] * 3) if (pk is not None and len(pk)) else 0.35 + 0.3 * abs(math.sin(i * 0.9))) * 10
+                x = 36 + i * 4; p.drawLine(QPointF(x, 22 - max(2, a)), QPointF(x, 22 + max(2, a)))
+            tx = 88
+        else:
+            tx = 36
+        f = QFont(p.font()); f.setPixelSize(12); f.setBold(True); p.setFont(f); p.setPen(QColor("#eef2f8"))
+        p.drawText(QRectF(tx, 0, w - tx - 10, h), Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(name, Qt.ElideMiddle, w - tx - 10))
+        p.end()
+        dr.setPixmap(pix); dr.setHotSpot(QPoint(18, h // 2)); dr.exec(Qt.CopyAction)
     def mouseReleaseEvent(self, e):
         scrub = self._scrub; self._scrub = None; press = self._press; self._press = None
         if scrub is not None: self.app.media_scrub_end()
@@ -583,10 +608,17 @@ class RotRow(QWidget):
 def label_w(text): return label(text, True, 12)
 
 
+from .groupbar import GroupModeBar
+
+
 class Inspector(Panel):
     def _init_core(self, app):
         super().__init__("Properties"); self.app = app; self.loading = False; self.rows = {}; self._seg = None; self._ratio = {}
-        self.empty = QLabel("Select a clip on the timeline\nto edit it here"); self.empty.setAlignment(Qt.AlignCenter); self.empty.setObjectName("Dim")
+        # Sleek UI-based Auto Group Modify mode bar (top-center of Properties when >1 media selected)
+        self.gm_bar = GroupModeBar(self)
+        self.gm_bar.changed.connect(self._set_gm_mode)
+        self.gm_bar.setVisible(False); self.body.addWidget(self.gm_bar)
+        self.empty = self._idle_page()                 # nothing selected: project info + effects to drag
         self.tabs = TabHost(); self.body.addWidget(self.empty, 1); self.body.addWidget(self.tabs, 1)
         def page():
             sa = QScrollArea(); sa.setWidgetResizable(True); sa.setFrameShape(QFrame.NoFrame); sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); w = QWidget(); w.setStyleSheet("background:transparent;"); f = QVBoxLayout(w)
@@ -608,7 +640,7 @@ class Inspector(Panel):
         sec = Section("Rotation", "rotate"); row = RotRow(self); self.rows["rot"] = row; sec.body.addWidget(row)
         fl = QHBoxLayout(); fl.setSpacing(6); fl.addWidget(Btn("Flip H", "flip", "soft", "Mirror left / right", lambda: self.quick("fh"), h=28)); fl.addWidget(Btn("Flip V", "swap_vert", "soft", "Mirror up / down", lambda: self.quick("fv"), h=28)); sec.body.addLayout(fl); f.addWidget(sec)
         self.org_show = Toggle("Show", bool(getattr(app, "origin_edit", False)), "Show the origin as a dot on the preview and drag it there (Alt = no snapping). The media turns and scales around this point.")
-        self.org_show.toggled.connect(self._on_origin_show); sec = Section("Origin", "center", self.org_show)
+        self.org_show.toggled.connect(self._on_origin_show); sec = Section("Origin", "origin", self.org_show)
         orow = QHBoxLayout(); orow.setSpacing(10); self._org_before = None
         self.org_x = NumberField(0.0, -500.0, 500.0, 1, "%", "X", 0.2); self.org_y = NumberField(0.0, -500.0, 500.0, 1, "%", "Y", 0.2)
         for nf in (self.org_x, self.org_y):
@@ -618,7 +650,7 @@ class Inspector(Panel):
         sec = Section("Look", "opacity"); row = PropRow(self, "opacity", "Opacity", 0, 100, 0, 100, 0, "%", "slider", "Opacity"); row.layout().itemAt(0).widget().setFixedWidth(52); self.rows["opacity"] = row; sec.body.addWidget(row)
         self.blend = Dropdown([(b.title(), b) for b in BLENDS]); self.blend.changed.connect(self.on_blend)
         br = QHBoxLayout(); l = label_w("Blend"); l.setFixedWidth(52); br.addWidget(l); br.addWidget(self.blend, 1); sec.body.addLayout(br); f.addWidget(sec)
-        f.addStretch(); self.tabs.addTab(sa, "Basic", "move", "Position, size, rotation, look")
+        f.addStretch(); self.tabs.addTab(sa, "Basic", "basic", "Position, size, rotation, look")
         # ---- Effects: effect layers (colour, blur, colour split, area blur, key ...) ----
         sa, f = page()
         self.area_panel = MaskPanel(app, holder_fn=lambda c: self.fx_panel.area_holder(c))
@@ -626,7 +658,7 @@ class Inspector(Panel):
         self.tabs.currentChanged.connect(lambda *_: self._repaint_viewport())          # the effect centre points show only while this tab is open
         # ---- Text ----
         sa, f = page(); sec = Section("Text", "text"); self.txt = TextBox(96); self.txt.textChanged.connect(lambda: self.on_text("text", self.txt.toPlainText())); sec.body.addWidget(self.txt); f.addWidget(sec)
-        sec = Section("Style", "adjust")
+        sec = Section("Style", "style")
         self.font_cb = FontPicker(store=app.settings); self.font_cb.changed.connect(lambda i: self.on_text("font", self.font_cb.currentData()))
         self.fsize = NumberField(40, 4, 1000, 0, " px", "", scrub=1.0); self.fsize.changed.connect(lambda v: self.on_text("fsize", int(v)))
         self.tcol = ColorButton(); self.tcol.changed.connect(lambda c: self.on_text("tcolor", c))
@@ -649,40 +681,126 @@ class Inspector(Panel):
         q = QHBoxLayout(); q.setSpacing(4)
         for txt, v in (("0.5\u00d7", 50), ("1\u00d7", 100), ("2\u00d7", 200), ("4\u00d7", 400)): q.addWidget(Btn(txt, None, "soft", "Set the speed to " + txt, lambda _=False, v=v: self.on_prop("speed", v), h=26))
         sec.body.addLayout(q); f.addWidget(sec)
-        sec = Section("Pitch", "sound"); self.pitch_tg = Toggle("Pitch follows speed", False, "On: faster = higher, slower = deeper (like a tape). Off: the pitch stays the same."); self.pitch_tg.toggled.connect(self.on_pitch); sec.body.addWidget(self.pitch_tg); f.addWidget(sec)
+        sec = Section("Pitch", "audio"); self.pitch_tg = Toggle("Pitch follows speed", False, "On: faster = higher, slower = deeper (like a tape). Off: the pitch stays the same."); self.pitch_tg.toggled.connect(self.on_pitch); sec.body.addWidget(self.pitch_tg); f.addWidget(sec)
         f.addStretch(); self.tabs.addTab(sa, "Speed", "speed", "Make the media faster or slower")
-        # ---- Keys: the motion curve between two keyframes ----
-        sa, f = page(); self.checked = set(); self._toggle_cid = None; self._more = False; self._presets_key = None
-        self.kprop = Dropdown([(lab, k) for k, lab in KEY_PROPS]); self.kprop.hide(); self.kprop.changed.connect(lambda *_: self.refresh())
-        sec = Section("Motion curve", "keys"); self.ease = EaseEditor(); self.ease.changed.connect(self.on_ease); self.ease.setMinimumHeight(190); sec.body.addWidget(self.ease)
-        self.kinfo = label_w(""); self.kinfo.setWordWrap(True); sec.body.addWidget(self.kinfo); f.addWidget(sec)
-        sec = Section("Apply the curve to", "layers"); self.toggle_row = QGridLayout(); self.toggle_row.setSpacing(6); sec.body.addLayout(self.toggle_row); self.toggles = {}
-        for i, (k, name) in enumerate(KEY_PROPS):
-            b = Btn(name, None, "soft", "", None, True, 28); b.toggled.connect(lambda v, k=k: self.on_toggle(k, v)); self.toggles[k] = b; self.toggle_row.addWidget(b, i // 2, i % 2)
-        acts = QGridLayout(); acts.setSpacing(6)
-        for i, (txt, ic, kind, tip, cb) in enumerate((
-                ("Apply", "done", "accent", "Copy the curve to every segment of the checked properties", self.apply_checked),
-                ("All segments", "layers", "soft", "Copy the curve to every segment of this property", self.apply_all),
-                ("Clear", "close", "soft", "Delete the keyframes of this property", self.clear_keys),
-                ("Clear all", "delete", "danger", "Delete the keyframes of every property of this clip", self.clear_all_keys))):
-            acts.addWidget(Btn(txt, ic, kind, tip, cb), i // 2, i % 2)
-        sec.body.addLayout(acts); f.addWidget(sec)
+        # ---- Keys: Alight Motion-style motion curve, modes, search, favorites, and keyframe tools ----
+        sa, f = page(); self._track = None; self._more = False; self._presets_key = None; self._fav_only = False
+        self.kprop = Dropdown(); self.kprop.changed.connect(self._pick_track)
+        sec = Section("Curve", "curve")
+        sec.body.addWidget(self.kprop)
+
+        # Curve Name pill + Edit / Save / Favorite / Reverse / Copy / Paste
+        cbar = QHBoxLayout(); cbar.setSpacing(4)
+        self.curve_name_lbl = QLabel("Linear"); self.curve_name_lbl.setStyleSheet("background:#0e0e13;border:1px solid #2b2b34;border-radius:12px;padding:4px 10px;color:#e8e8f0;font-weight:600;")
+        cbar.addWidget(self.curve_name_lbl, 1)
+        cbar.addWidget(Btn("", "edit", "ghost", "Rename / save curve preset", self._save_preset, h=26))
+        self.fav_btn = Btn("☆", None, "ghost", "Favorite / unfavorite this curve", self._toggle_cur_fav, h=26)
+        cbar.addWidget(self.fav_btn)
+        cbar.addWidget(Btn("↔", None, "ghost", "Reverse curve", self._reverse_curve, h=26))
+        cbar.addWidget(Btn("Copy", None, "ghost", "Copy curve", self._copy_curve, h=26))
+        cbar.addWidget(Btn("Paste", None, "ghost", "Paste curve", self._paste_curve, h=26))
+        sec.body.addLayout(cbar)
+
+        # Curve canvas + Right vertical mode bar (Bezier, Bounce/Elastic, Cycle/Loop, Step/Free)
+        grow = QHBoxLayout(); grow.setSpacing(6)
+        self.ease = EaseEditor(); self.ease.changed.connect(self.on_ease); self.ease.setMinimumHeight(190)
+        grow.addWidget(self.ease, 1)
+        mcol = QVBoxLayout(); mcol.setSpacing(4)
+        self._mode_btns = {}
+        for mid, txt, tip in (
+                ("bezier", "∿", "Cubic Bezier curve"),
+                ("bounce", "⌄", "Bounce / Elastic curve (free edit)"),
+                ("cycle", "⟲", "Loop / Cycle animation curve (free edit)"),
+                ("free", "⋮", "Free Style multi-point / Step curve (click graph to add points)")):
+            b = Btn(txt, None, "soft", tip, lambda _=False, m=mid: self._switch_curve_mode(m), h=36)
+            b.setFixedWidth(36); self._mode_btns[mid] = b; mcol.addWidget(b)
+        mcol.addStretch()
+        grow.addLayout(mcol)
+        sec.body.addLayout(grow)
+
+        # Inline mode parameters bar
+        self.mode_bar = QWidget(); self.mode_lay = QHBoxLayout(self.mode_bar); self.mode_lay.setContentsMargins(0, 2, 0, 2); self.mode_lay.setSpacing(6)
+        sec.body.addWidget(self.mode_bar)
+        self.kinfo = label_w(""); self.kinfo.setWordWrap(True); sec.body.addWidget(self.kinfo)
+
+        # Manage Curve Line buttons (All Segments, All Key, Clear, Clear All Seg, Clear All)
+        acts = QHBoxLayout(); acts.setSpacing(4)
+        for txt, kind, tip, cb in (
+                ("All Segments", "soft", "Use this curve on every segment of the value chosen above", self.apply_all),
+                ("All Key", "accent", "Use this curve on every keyframe of the clip, effects included", self.apply_everything),
+                ("Clear", "soft", "Delete the keyframes of the value chosen above", self.clear_keys),
+                ("Clear All Seg", "soft", "Reset all segment curves of this value back to Linear", self.clear_all_seg),
+                ("Clear All", "danger", "Delete every keyframe of this clip, effects included", self.clear_all_keys)):
+            acts.addWidget(Btn(txt, None, kind, tip, cb, h=26))
+        sec.body.addLayout(acts)
+
+        # Keyframe Copy / Paste / Duplicate / Reverse across Media & Timeline
+        kacts = QHBoxLayout(); kacts.setSpacing(4)
+        for txt, tip, cb in (
+                ("Copy Keys", "Copy selected keyframes (Ctrl+C)", lambda: self.app.copy_sel_keys() if hasattr(self.app, "copy_sel_keys") else None),
+                ("Paste Keys", "Paste keyframes at playhead onto current clip (Ctrl+V)", lambda: self.app.paste_sel_keys() if hasattr(self.app, "paste_sel_keys") else None),
+                ("Duplicate", "Duplicate selected keyframes (Ctrl+D)", lambda: self.app.duplicate_sel_keys() if hasattr(self.app, "duplicate_sel_keys") else None),
+                ("Reverse Keys", "Reverse timing of selected keyframes", lambda: self.app.reverse_sel_keys() if hasattr(self.app, "reverse_sel_keys") else None)):
+            kacts.addWidget(Btn(txt, None, "soft", tip, cb, h=26))
+        sec.body.addLayout(kacts)
+        f.addWidget(sec)
+
+        # Curve Presets with Search & Favorites
         self.more_btn = Btn("More", "expand_more", "ghost", "Show all presets", self._toggle_more, h=26)
-        sec = Section("Curve presets", "timeline"); sec.addRight(Btn("Save", "save", "ghost", "Keep the curve above as a preset of your own", self._save_preset, h=26)); sec.addRight(self.more_btn)
-        self.preset_grid = QGridLayout(); self.preset_grid.setSpacing(8); sec.body.addLayout(self.preset_grid); f.addWidget(sec)
+        psec = Section("Curve presets", "timeline")
+        psec.addRight(Btn("Save", "save", "ghost", "Keep the curve above as a preset of your own", self._save_preset, h=26))
+        psec.addRight(self.more_btn)
+        srow = QHBoxLayout(); srow.setSpacing(4)
+        self.curve_search = QLineEdit(); self.curve_search.setPlaceholderText("Search curves...")
+        self.curve_search.textChanged.connect(lambda *_: self._rebuild_presets())
+        srow.addWidget(self.curve_search, 1)
+        self.fav_filter_btn = Btn("★", None, "soft", "Show favorites only", self._toggle_fav_filter, h=28)
+        self.fav_filter_btn.setFixedWidth(32)
+        srow.addWidget(self.fav_filter_btn)
+        psec.body.addLayout(srow)
+        self.preset_grid = QGridLayout(); self.preset_grid.setSpacing(8); psec.body.addLayout(self.preset_grid); f.addWidget(psec)
         f.addStretch(); self.tabs.addTab(sa, "Keys", "keys", "Keyframes and motion curves")
         # ---- Bone2D: which animation of the rig this clip plays, loop, speed ----
         from .bone2d_ui import Bone2DPanel
         sa, f = page(); self.b2d_panel = Bone2DPanel(app); f.addWidget(self.b2d_panel); f.addStretch(); self.tabs.addTab(sa, "Bone2D", "compound", "Which animation of the puppet plays, and how")
+    # ---- nothing selected ----
+    def _idle_page(self):
+        host = TabHost()
+        def page():
+            w = QWidget(); f = QVBoxLayout(w); f.setContentsMargins(2, 10, 6, 10); f.setSpacing(10); return w, f
+        w, f = page(); sec = Section("Project info", "project_info"); g = QGridLayout(); g.setSpacing(8); g.setColumnStretch(1, 1); self.pinfo = {}
+        for i, name in enumerate(("Name", "Resolution", "Frame rate", "Duration", "Tracks", "Clips")):
+            v = QLabel("-"); v.setWordWrap(True); self.pinfo[name] = v; g.addWidget(label_w(name), i, 0); g.addWidget(v, i, 1)
+        sec.body.addLayout(g); f.addWidget(sec); f.addStretch(); host.addTab(w, "Project", "project_info", "About this project")
+        w, f = page(); hint = label_w("Drag an effect onto the timeline to make an effect box"); hint.setWordWrap(True); f.addWidget(hint)
+        self.idle_fx_btn = Btn("Browse effects", "browse", "accent", "Open the gallery, then drag an effect onto the timeline", self._idle_picker)
+        f.addWidget(self.idle_fx_btn); f.addStretch(); host.addTab(w, "Effects", "effects", "Effects to drag onto the timeline")
+        return host
+    def _idle_picker(self):
+        pk = EffectPicker(self.app, self.window()); b = self.idle_fx_btn; g = b.mapToGlobal(QPoint(b.width() - pk.width(), b.height() + 4))
+        scr = self.screen().availableGeometry(); pk.move(max(scr.left() + 4, g.x()), min(g.y(), scr.bottom() - pk.height() - 4)); pk.show()
+    def _load_info(self):
+        p = self.app.proj
+        if not p: return
+        d = p.duration()
+        for name, val in (("Name", p.name), ("Resolution", "%d \u00d7 %d" % (p.w, p.h)), ("Frame rate", "%g fps" % p.fps),
+                          ("Duration", "%02d:%05.2f" % divmod(round(d, 2), 60)), ("Tracks", len(p.tracks)), ("Clips", len(p.clips))):
+            self.pinfo[name].setText(str(val))
     # ---- refresh ----
     def _refresh_core(self, full=False):
         c = self.app.sel_clip(); self.empty.setVisible(c is None); self.tabs.setVisible(c is not None)
-        if not c: return
+        multi_n = len(getattr(self.app, "multi", set()))
+        show_gm = bool(c is not None and multi_n > 1 and c["id"] in getattr(self.app, "multi", set()))
+        self.gm_bar.setVisible(show_gm)
+        if show_gm:
+            self.gm_bar.set_state(multi_n, getattr(self.app, "group_mode", "offset"))
+        if not c: self._shown_cid = None; self._load_info(); return
         self.loading = True; k = c["kind"]; vis = is_visual(k)
-        for i, ok in enumerate((vis, vis, k == "text", k in ("video", "audio", "compound"), k in SPEED_KINDS, True, k == "bone2d")): self.tabs.setTabVisible(i, ok)
+        for i, ok in enumerate((vis, vis or k == "fxbox", k == "text", k in ("video", "audio", "compound"), k in SPEED_KINDS, True, k == "bone2d")): self.tabs.setTabVisible(i, ok)
+        if k == "fxbox" and c["id"] != getattr(self, "_shown_cid", None): self.tabs.setCurrentIndex(self.fx_tab)          # a newly picked effect box opens on its effects
         if k == "bone2d": self.b2d_panel.load(c)
         lt = self.app.t - c["start"]
-        for n, row in self.rows.items(): row.set(prop_at(c, n, lt), key_at(c, n, lt) is not None, bool(c["props"][n]["k"]))
+        for n, row in self.rows.items(): row.kb.color = prop_color(n); row.set(prop_at(c, n, lt), key_at(c, n, lt) is not None, bool(c["props"][n]["k"]))
         ox, oy = (lambda o: (o[0], o[1]) if isinstance(o, (list, tuple)) and len(o) >= 2 else (0.0, 0.0))(c.get("origin"))
         for nf, val in ((self.org_x, ox), (self.org_y, oy)):
             if nf._press is None and not nf.ed.isVisible(): nf.setValue(val)
@@ -690,23 +808,19 @@ class Inspector(Panel):
         self.afx_panel.setVisible(k != "compound"); self.sound.load(c)
         self.fx_panel.load(c, force=full)
         self.afx_panel.load(c, force=full)
+        self._shown_cid = c["id"]
         self.pitch_tg.blockSignals(True); self.pitch_tg.setChecked(bool(c.get("pitch_follow", False))); self.pitch_tg.blockSignals(False)
         if full:
             if self.txt.toPlainText() != c["text"]: self.txt.setPlainText(c["text"])
             if self.font_cb.findData(c["font"]) >= 0: self.font_cb.setCurrentData(c["font"])
             self.fsize.setValue(int(c["fsize"])); self.tcol.set(c["tcolor"])
             self.bold.setChecked(bool(c["bold"])); self.stroke.setValue(int(c["stroke"])); self.scol.set(c["scolor"])
-        self._sync_toggles(c)
-        name = self.kprop.currentData(); ks = c["props"][name]["k"]; self._seg = None
-        for i in range(len(ks) - 1):
-            if ks[i]["t"] - 1e-6 <= lt < ks[i + 1]["t"]: self._seg = i
-        if self._seg is None:
-            self.kinfo.setText(f"{len(ks)} keyframe(s). Put the playhead between two keyframes to shape the motion."); self.ease.setEnabled(False)
-        else:
-            e = ks[self._seg]["e"]; self.kinfo.setText(f"Segment {self._seg + 1} → {self._seg + 2} of {len(ks)} keyframes")
-            self.ease.setEnabled(True); self.ease.set_e(e)
+        self._sync_curve(c, lt)
         self.loading = False
     # ---- edits ----
+    def _set_gm_mode(self, mode):
+        self.app.group_mode = mode
+        self.gm_bar.set_state(len(getattr(self.app, "multi", set())), mode)
     def _c(self):
         return None if self.loading else self.app.sel_clip()
     def on_prop(self, name, v):
@@ -741,61 +855,200 @@ class Inspector(Panel):
         c = self._c()
         if not c: return
         self.app.checkpoint(); c["pitch_follow"] = bool(v); self.app.on_changed(insp=False)
-    # ---- keyframe tab helpers: curve toggles, presets, apply / clear ----
-    def _curve_props(self, c):
-        if c is None: return []
-        return [k for k, _ in KEY_PROPS if k in c["props"] and ((k in ("speed",) and c["kind"] in SPEED_KINDS) or (k != "speed" and (k == "volume") == (c["kind"] == "audio")))]
-    def _sync_toggles(self, c):
-        cid = c["id"] if c else None
-        if getattr(self, "_toggle_cid", None) != cid: self._toggle_cid = cid; self.checked = set(); self._presets_key = None
-        avail = self._curve_props(c)
-        for k, b in self.toggles.items():
-            b.setVisible(k in avail); b.blockSignals(True); b.setChecked(k in self.checked); b.blockSignals(False)
-        key = (cid, len(self.app.settings["curve_presets"] or {}), self._more)
+    # ---- keyframe tab helpers: curve box, presets, apply / clear ----
+    def _sync_curve(self, c, lt):
+        """The curve box shows the chosen keyframed value (any clip property or effect parameter)."""
+        ts = tracks(c); ids = [x[0] for x in ts]
+        lay = getattr(self.app, "sel_layer", None)          # a key clicked in a timeline stack: show its curve
+        if lay != getattr(self, "_last_layer", None):
+            self._last_layer = lay
+            if lay in ids: self._track, self._track_cid = lay, c["id"]
+        if self._track not in ids or self._track_cid != c["id"]:          # prefer one that has a segment under the playhead
+            good = [x for x in ts if len(x[2]) > 1]
+            here = [x for x in good if x[2][0]["t"] - 1e-6 <= lt <= x[2][-1]["t"] + 1e-6]
+            self._track = (here or good or ts or [(None,)])[0][0]
+        self._track_cid = c["id"]
+        items = [(x[1], x[0]) for x in ts]
+        if self.kprop.items != items:
+            self.kprop.clear()
+            for it in items: self.kprop.addItem(*it)
+        self.kprop.setCurrentData(self._track); self.kprop.setVisible(bool(ts)); self.kprop.update()
+        cur = next((x for x in ts if x[0] == self._track), None)
+        ks = cur[2] if cur else []; self._seg = segment(ks, lt); self.ease.color = cur[3] if cur else None
+        self.ease.setEnabled(self._seg is not None)
+        if self._seg is None:
+            self.kinfo.setText("Add at least 2 keyframes (any value or effect) to shape the motion.")
+        else:
+            m = curve_mode(ks[self._seg].get("e", [0, 0, 1, 1]))
+            hint = "Click graph to add points, right-click to delete." if m == "free" else "Drag the yellow dots."
+            self.kinfo.setText(f"Segment {self._seg + 1} → {self._seg + 2} of {len(ks)} keyframes. {hint}")
+            self.ease.set_e(ks[self._seg].get("e", [0, 0, 1, 1]))
+        self._sync_curve_chrome()
+        self.ease.update()
+        key = (c["id"], len(self.app.settings["curve_presets"] or {}), len(favorite_names(self.app.settings)), self._more, self._fav_only, self.curve_search.text())
         if self._presets_key != key: self._rebuild_presets()
-    def on_toggle(self, k, on):
-        if on: self.checked.add(k); self.kprop.setCurrentIndex(self.kprop.findData(k))
-        else: self.checked.discard(k)
-    def apply_checked(self):
+    def _matched_preset_name(self):
+        for name, cv in all_presets(self.app.settings).items():
+            if curves_equal(cv, self.ease.e): return name
+        return None
+    def _sync_curve_chrome(self):
+        m = self.ease.mode()
+        grp = "bounce" if m in ("bounce", "elastic") else ("free" if m in ("free", "step") else m)
+        for mid, btn in self._mode_btns.items():
+            btn.kind = "accent" if mid == grp else "soft"; btn.update()
+        name = self._matched_preset_name()
+        self.curve_name_lbl.setText(name or f"Custom ({m.title()})")
+        favs = favorite_names(self.app.settings)
+        is_fav = bool(name and name in favs)
+        self.fav_btn.label = "★" if is_fav else "☆"; self.fav_btn.kind = "accent" if is_fav else "ghost"; self.fav_btn.update()
+        self._rebuild_mode_bar()
+    def _switch_curve_mode(self, mid):
+        cur_m = self.ease.mode()
+        if mid == "bezier":
+            nv = list(self.ease.e) if isinstance(self.ease.e, list) else [.42, 0, .58, 1]
+        elif mid == "bounce":
+            if cur_m == "bounce": nv = {"mode": "elastic", "amp": 1.0, "freq": 3.0, "decay": 5.0, "dir": "out"}
+            else: nv = {"mode": "bounce", "bounces": 4, "decay": 0.52, "dir": "out", "power": 1.0}
+        elif mid == "cycle":
+            nv = {"mode": "cycle", "cycles": 3.0, "wave": "pingpong", "amp": 1.0, "decay": 0.0, "bias": 0.0, "e": [.42, 0, .58, 1]}
+        else:
+            if cur_m == "free": nv = {"mode": "step", "steps": 6}
+            else: nv = {"mode": "free", "pts": [[0.0, 0.0], [0.35, 0.8], [0.65, 0.2], [1.0, 1.0]], "loop": 1, "smooth": True, "pingpong": False}
+        self.apply_curve(nv)
+    def _rebuild_mode_bar(self):
+        while self.mode_lay.count():
+            it = self.mode_lay.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        m = self.ease.mode()
+        def _upd(fn):
+            def _go(*_):
+                nv = copy.deepcopy(self.ease.e) if isinstance(self.ease.e, dict) else list(self.ease.e)
+                fn(nv); self.apply_curve(nv)
+            return _go
+        if m == "bounce":
+            self.mode_lay.addWidget(label_w("Bounces"))
+            nb = NumberField(int(self.ease.e.get("bounces", 4)), 1, 12, 0, "", "", scrub=0.2); nb.changed.connect(lambda v: _upd(lambda d: d.__setitem__("bounces", int(v)))()); self.mode_lay.addWidget(nb)
+            self.mode_lay.addWidget(label_w("Decay"))
+            nd = NumberField(float(self.ease.e.get("decay", 0.52)), 0.15, 0.95, 2, "", "", scrub=0.02); nd.changed.connect(lambda v: _upd(lambda d: d.__setitem__("decay", float(v)))()); self.mode_lay.addWidget(nd)
+            cb = Dropdown(); [cb.addItem(l, k) for k, l in (("out", "Out"), ("in", "In"), ("inout", "In-Out"))]; cb.setCurrentData(self.ease.e.get("dir", "out"))
+            cb.changed.connect(lambda *_: _upd(lambda d: d.__setitem__("dir", cb.currentData()))()); self.mode_lay.addWidget(cb)
+        elif m == "elastic":
+            self.mode_lay.addWidget(label_w("Freq"))
+            nf = NumberField(float(self.ease.e.get("freq", 3.0)), 1.0, 8.0, 1, "", "", scrub=0.1); nf.changed.connect(lambda v: _upd(lambda d: d.__setitem__("freq", float(v)))()); self.mode_lay.addWidget(nf)
+            self.mode_lay.addWidget(label_w("Amp"))
+            na = NumberField(float(self.ease.e.get("amp", 1.0)), 0.2, 1.5, 2, "", "", scrub=0.05); na.changed.connect(lambda v: _upd(lambda d: d.__setitem__("amp", float(v)))()); self.mode_lay.addWidget(na)
+            self.mode_lay.addWidget(label_w("Decay"))
+            nd = NumberField(float(self.ease.e.get("decay", 5.0)), 1.0, 10.0, 1, "", "", scrub=0.2); nd.changed.connect(lambda v: _upd(lambda d: d.__setitem__("decay", float(v)))()); self.mode_lay.addWidget(nd)
+        elif m == "cycle":
+            self.mode_lay.addWidget(label_w("Cycles"))
+            nc = NumberField(float(self.ease.e.get("cycles", 3.0)), 0.5, 12.0, 1, "", "", scrub=0.2); nc.changed.connect(lambda v: _upd(lambda d: d.__setitem__("cycles", float(v)))()); self.mode_lay.addWidget(nc)
+            cb = Dropdown(); [cb.addItem(l, k) for k, l in (("pingpong", "Ping-Pong"), ("sine", "Sine"), ("saw", "Saw"))]; cb.setCurrentData(self.ease.e.get("wave", "pingpong"))
+            cb.changed.connect(lambda *_: _upd(lambda d: d.__setitem__("wave", cb.currentData()))()); self.mode_lay.addWidget(cb)
+            self.mode_lay.addWidget(label_w("Decay"))
+            nd = NumberField(float(self.ease.e.get("decay", 0.0)), 0.0, 0.95, 2, "", "", scrub=0.02); nd.changed.connect(lambda v: _upd(lambda d: d.__setitem__("decay", float(v)))()); self.mode_lay.addWidget(nd)
+        elif m == "step":
+            self.mode_lay.addWidget(label_w("Steps"))
+            ns = NumberField(int(self.ease.e.get("steps", 4)), 1, 16, 0, "", "", scrub=0.2); ns.changed.connect(lambda v: _upd(lambda d: d.__setitem__("steps", int(v)))()); self.mode_lay.addWidget(ns)
+            self.mode_lay.addStretch()
+        elif m == "free":
+            self.mode_lay.addWidget(label_w("Loop"))
+            nl = NumberField(int(self.ease.e.get("loop", 1)), 1, 10, 0, "×", "", scrub=0.2); nl.changed.connect(lambda v: _upd(lambda d: d.__setitem__("loop", int(v)))()); self.mode_lay.addWidget(nl)
+            sm = Toggle("Smooth", bool(self.ease.e.get("smooth", True))); sm.toggled.connect(lambda v: _upd(lambda d: d.__setitem__("smooth", bool(v)))()); self.mode_lay.addWidget(sm)
+            pp = Toggle("Ping-Pong", bool(self.ease.e.get("pingpong", False))); pp.toggled.connect(lambda v: _upd(lambda d: d.__setitem__("pingpong", bool(v)))()); self.mode_lay.addWidget(pp)
+        else:
+            self.mode_lay.addWidget(label_w("Bezier handles (or drag yellow dots)"))
+            self.mode_lay.addStretch()
+    def _pick_track(self, *_):
+        self._track = self.kprop.currentData(); self.refresh()
+    def _keys_of(self, c, tid):
+        return next((x[2] for x in tracks(c) if x[0] == tid), [])
+    def _set_curve(self, c, keys):
+        for kf in keys: kf["e"] = copy.deepcopy(self.ease.e) if isinstance(self.ease.e, dict) else list(self.ease.e)
+        # a new speed curve must not make the clip read past the end of its file
+        if c["kind"] in ("video", "audio") and c.get("src_dur", 0) > 0 and c["props"]["speed"]["k"] and src_time(c, c["dur"]) > c["src_dur"]:
+            c["dur"] = max(1.0 / self.app.proj.fps, local_of_src(c, c["src_dur"] - c["inp"]))
+        self.app.on_changed(insp=False)
+    def clear_all_seg(self):
         c = self.app.sel_clip()
-        if not c: return
-        curve = self._curve_to_copy(); names = list(self.checked) or [self.kprop.currentData()]
-        targets = [kf for n in names for kf in c["props"].get(n, {}).get("k", [])[:-1]]
-        if not targets:
-            if hasattr(self.app, "toast"): self.app.toast.show_msg("Add at least 2 keyframes to the checked properties first")
-            return
-        self.app.checkpoint()
-        for kf in targets: kf["e"] = list(curve)
-        self.app.on_changed(insp=False); self.refresh()
+        if not c or len(self._keys_of(c, self._track)) < 2: return
+        self.app.checkpoint(); self.ease.set_e([0, 0, 1, 1]); self._set_curve(c, self._keys_of(c, self._track)); self._sync_curve_chrome()
+    def _reverse_curve(self):
+        self.apply_curve(reverse_curve(self.ease.e))
+    def _copy_curve(self):
+        self.app._curve_copy = copy.deepcopy(self.ease.e)
+    def _paste_curve(self):
+        cv = getattr(self.app, "_curve_copy", None)
+        if cv is not None: self.apply_curve(copy.deepcopy(cv))
+    def apply_everything(self):
+        c = self.app.sel_clip()
+        if not c or not any(len(x[2]) > 1 for x in tracks(c)): return
+        self.app.checkpoint(); self._set_curve(c, [k for x in tracks(c) for k in x[2]])
     def clear_all_keys(self):
         c = self.app.sel_clip()
         if not c: return
-        self.app.checkpoint(); t = self.app.t - c["start"]
-        for n in self._curve_props(c): c["props"][n]["v"] = prop_at(c, n, t); c["props"][n]["k"] = []
+        self.app.checkpoint(); lt = self.app.t - c["start"]
+        for n, p in c["props"].items():
+            if p["k"]: p["v"] = prop_at(c, n, lt); p["k"] = []
+        for e in c.get("effects", []):
+            for key, ks in (e.get("keys") or {}).items():
+                if ks: e["p"][key] = _fx_key_value(e, key, lt, e["p"].get(key))
+            e["keys"] = {}
         self.app.on_changed(insp=False); self.refresh()
-    def apply_curve(self, curve):
-        self.ease.set_e(curve)
+    def apply_curve(self, curve, *_):
+        self.ease.set_e(curve); self._sync_curve_chrome()
         if self._seg is not None: self.on_ease(curve)
     def _toggle_more(self):
         self._more = not self._more; self._rebuild_presets()
+    def _toggle_fav_filter(self):
+        self._fav_only = not self._fav_only
+        self.fav_filter_btn.kind = "accent" if self._fav_only else "soft"; self.fav_filter_btn.update()
+        self._rebuild_presets()
+    def _toggle_cur_fav(self):
+        name = self._matched_preset_name()
+        if not name:
+            self._save_preset()
+            name = self._matched_preset_name()
+        if name: self._toggle_preset_fav(name)
+    def _toggle_preset_fav(self, name):
+        favs = list(favorite_names(self.app.settings))
+        if name in favs: favs.remove(name)
+        else: favs.append(name)
+        self.app.settings["curve_favorites"] = favs; self.app.settings.save()
+        self._sync_curve_chrome(); self._rebuild_presets()
+    def _delete_preset(self, name):
+        cp = self.app.settings["curve_presets"]
+        if isinstance(cp, dict) and name in cp:
+            del cp[name]; self.app.settings.save(); self._rebuild_presets()
     def _save_preset(self):
         name, ok = QInputDialog.getText(self, "Save curve", "Name for this curve:")
         name = (name or "").strip()
         if not ok or not name: return
         if not isinstance(self.app.settings["curve_presets"], dict): self.app.settings["curve_presets"] = {}
-        self.app.settings["curve_presets"][name] = [float(v) for v in self.ease.e]; self.app.settings.save(); self._rebuild_presets()
+        val = copy.deepcopy(self.ease.e) if isinstance(self.ease.e, dict) else [float(v) for v in self.ease.e]
+        self.app.settings["curve_presets"][name] = val; self.app.settings.save()
+        self._sync_curve_chrome(); self._rebuild_presets()
     def _rebuild_presets(self):
         c = self.app.sel_clip(); cid = c["id"] if c else None
-        self._presets_key = (cid, len(self.app.settings["curve_presets"] or {}), self._more)
+        q = self.curve_search.text().strip().lower()
+        favs = favorite_names(self.app.settings)
+        self._presets_key = (cid, len(self.app.settings["curve_presets"] or {}), len(favs), self._more, self._fav_only, q)
         while self.preset_grid.count():
             w = self.preset_grid.takeAt(0).widget()
             if w: w.deleteLater()
+        customs = set((self.app.settings["curve_presets"] or {}).keys())
         items = list(all_presets(self.app.settings).items())
-        shown = items if self._more else items[:6]
+        if q: items = [(n, cv) for n, cv in items if q in n.lower()]
+        if self._fav_only: items = [(n, cv) for n, cv in items if n in favs]
+        items.sort(key=lambda it: (0 if it[0] in favs else 1))
+        shown = items if (self._more or q or self._fav_only) else items[:6]
         for i, (name, curve) in enumerate(shown):
-            tile = PresetTile(name, curve, selected=[round(v, 3) for v in curve] == [round(float(v), 3) for v in self.ease.e])
-            tile.clicked.connect(self.apply_curve); self.preset_grid.addWidget(tile, i // 3, i % 3)
-        self.more_btn.label = "Less" if self._more else "More"; self.more_btn.setIconName("expand_less" if self._more else "expand_more"); self.more_btn.setVisible(len(items) > 6); self.more_btn.update()
+            tile = PresetTile(name, curve, selected=curves_equal(curve, self.ease.e), fav=(name in favs), custom=(name in customs))
+            tile.clicked.connect(self.apply_curve)
+            tile.fav_toggled.connect(self._toggle_preset_fav)
+            tile.delete_req.connect(self._delete_preset)
+            self.preset_grid.addWidget(tile, i // 3, i % 3)
+        self.more_btn.label = "Less" if self._more else "More"; self.more_btn.setIconName("expand_less" if self._more else "expand_more")
+        self.more_btn.setVisible(len(items) > 6 and not q and not self._fav_only); self.more_btn.update()
     def toggle_key(self, name, only_remove=False):
         c = self.app.sel_clip()
         if not c: return
@@ -805,9 +1058,14 @@ class Inspector(Panel):
         self.app.on_changed(insp=False); self.refresh()
     def clear_keys(self):
         c = self.app.sel_clip()
-        if not c: return
-        self.app.checkpoint(); name = self.kprop.currentData(); p = c["props"][name]
-        p["v"] = prop_at(c, name, self.app.t - c["start"]); p["k"] = []; self.app.on_changed(insp=False); self.refresh()
+        if not c or self._track is None: return
+        self.app.checkpoint(); lt = self.app.t - c["start"]; tid = self._track
+        if tid[0] == "p":
+            p = c["props"][tid[1]]; p["v"] = prop_at(c, tid[1], lt); p["k"] = []
+        else:
+            e = next(e for e in c["effects"] if e["id"] == tid[1])
+            e["p"][tid[2]] = _fx_key_value(e, tid[2], lt, e["p"].get(tid[2])); e["keys"].pop(tid[2], None)
+        self.app.on_changed(insp=False); self.refresh()
     def jump(self, d):
         c = self.app.sel_clip()
         if not c: return
@@ -817,17 +1075,13 @@ class Inspector(Panel):
     def on_ease(self, e):
         c = self._c()
         if not c or self._seg is None: return
-        self.app.checkpoint(("ease", c["id"])); c["props"][self.kprop.currentData()]["k"][self._seg]["e"] = list(e)
-        self.app.on_changed(insp=False)
-    def _curve_to_copy(self):
-        # The curve editor is the source of truth (including a newly selected preset).
-        return [float(v) for v in self.ease.e]
+        ks = self._keys_of(c, self._track)
+        if self._seg >= len(ks) - 1: return
+        self.app.checkpoint(("ease", c["id"])); self._set_curve(c, [ks[self._seg]])
     def apply_all(self):
         c = self.app.sel_clip()
-        if not c: return
-        self.app.checkpoint()
-        for kf in c["props"][self.kprop.currentData()]["k"]: kf["e"] = list(self.ease.e)
-        self.app.on_changed(insp=False)
+        if not c or len(self._keys_of(c, self._track)) < 2: return
+        self.app.checkpoint(); self._set_curve(c, self._keys_of(c, self._track))
     def on_blend(self, i):
         c = self._c()
         if c: self.app.checkpoint(); c["blend"] = BLENDS[i]; self.app.on_changed(insp=False)
@@ -843,7 +1097,7 @@ class Inspector(Panel):
         self.app.checkpoint(); lt = self.app.t - c["start"]; P = self.app.proj
         if what == "fit": set_prop(c, "sx", lt, 100.0); set_prop(c, "sy", lt, 100.0)
         elif what == "fill":
-            bs = self.app.renderer.base_size(P, c)
+            bs = self.app.renderer.base_size(P, text_at(c, lt))
             if bs: f = round(max(P.w / bs[0], P.h / bs[1]) * 100, 2); set_prop(c, "sx", lt, f); set_prop(c, "sy", lt, f); set_prop(c, "x", lt, 0.0); set_prop(c, "y", lt, 0.0)
         elif what == "fh": set_prop(c, "sx", lt, -prop_at(c, "sx", lt))
         elif what == "fv": set_prop(c, "sy", lt, -prop_at(c, "sy", lt))

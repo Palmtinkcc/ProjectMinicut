@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"pattern": "stripes", "warp": 60, "scale": 40, "mode": "overlay", "opacity": 75, "seed": 4},
+    {"opacity": 0}
+  ]
+}

@@ -37,12 +37,15 @@ class Viewport(QWidget, PointOverlay):
         ms = getattr(getattr(self.app, "_rworker", None), "last_ms", 0.0) or 0.0
         if abs(fps - self._fps) > 0.05 or abs(ms - self._fps_ms) > 0.5:
             self._fps = fps; self._fps_ms = ms
-            if self._fps_on() and self.isVisible(): self.update(QRect(0, 0, 190, 40))
+            if (self._fps_on() or self._detail_on()) and self.isVisible(): self.update(QRect(0, 0, min(self.width(), 640), 460 if self._detail_on() else 40))
     def _fps_on(self):
         try: return bool(self.app.settings["show_fps"])
         except Exception: return False
+    def _detail_on(self):
+        try: return bool(self.app.settings["show_frame_detail"])
+        except Exception: return False
     def _paint_fps(self, p):
-        if not self._fps_on(): return
+        if not self._fps_on() or self._detail_on(): return      # the detail panel has its own FPS
         try: tgt = float(min(self.app.proj.fps, self.app.settings["preview_fps"]))
         except Exception: tgt = 30.0
         playing = bool(getattr(self.app, "playing", False)); fps = self._fps
@@ -52,6 +55,22 @@ class Viewport(QWidget, PointOverlay):
         if bm is not None and time.monotonic() - getattr(bm, "last_hit", 0.0) < 0.6: txt += "  |  proxy"
         f = QFont(QApplication.font()); f.setPixelSize(12); f.setBold(True); p.setFont(f); w = p.fontMetrics().horizontalAdvance(txt) + 16
         p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 170)); p.drawRoundedRect(QRectF(8, 8, w, 22), 6, 6); p.setPen(col); p.drawText(QRectF(8, 8, w, 22), Qt.AlignCenter, txt)
+    def _paint_dev(self, p):
+        """Show Frame detail on: the full panel. Off: nothing, except the red banner when the GPU failed."""
+        try:
+            from ..render import gpupolicy as POL
+            crit = POL.critical_text(); y = 8
+            if self._fps_on() and not self._detail_on(): y = 36
+            if crit:
+                f = QFont(QApplication.font()); f.setPixelSize(12); f.setBold(True); p.setFont(f); fm = p.fontMetrics()
+                msg = "CRITICAL: GPU FAILED - " + crit; w = min(self.width() - 16, fm.horizontalAdvance(msg) + 16)
+                p.setPen(Qt.NoPen); p.setBrush(QColor(200, 20, 20, 235)); p.drawRoundedRect(QRectF(8, y, w, 24), 6, 6)
+                p.setPen(QColor(255, 255, 255)); p.drawText(QRectF(14, y, w - 12, 24), Qt.AlignVCenter | Qt.AlignLeft, fm.elidedText(msg, Qt.ElideRight, int(w - 14))); y += 30
+            if self._detail_on():
+                from .frame_hud import paint_hud
+                paint_hud(self, p, y)
+        except Exception as ex:
+            if not getattr(self, "_hud_warned", False): self._hud_warned = True; print("frame detail:", ex)
     def _meter_tick(self):
         now = time.monotonic(); self._fps_tick(now); live = (bool(getattr(self.app, "playing", False)) or bool(getattr(self.app, "_rec", None)) or bool((getattr(self.app, "_mprev", None) or {}).get("playing"))) and now - METER["t"] < 0.3
         tgt = (METER["l"], METER["r"]) if live else (0.0, 0.0); ch = False
@@ -189,7 +208,7 @@ class Viewport(QWidget, PointOverlay):
                 mc = QColor(UI["marquee"]); fc = QColor(mc); fc.setAlpha(50)
                 p.setPen(QPen(mc, 1)); p.setBrush(fc); p.drawRect(QRectF(d["p0"], d["p"]).normalized())
             self._pt_paint(p)          # effect centre points (Effects tab) / origin of the media (Origin card)
-        self._paint_meter(p); self._paint_fps(p)
+        self._paint_meter(p); self._paint_fps(p); self._paint_dev(p)
     def _hit(self, pos):
         c = self.app.sel_clip()
         if not self._active(c): return None, None

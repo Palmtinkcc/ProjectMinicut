@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"progress": 45, "cx": 30, "cy": 70, "feather": 15, "hole": false},
+    {"progress": 65, "hole": true, "feather": 0}
+  ]
+}

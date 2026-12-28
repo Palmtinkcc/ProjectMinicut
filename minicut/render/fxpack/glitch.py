@@ -90,7 +90,7 @@ reg("sliceglitch", G, "Slice glitch", GP([I("slices", "Slices", 14, 2, 60), CH("
 def fx_noiseline(img, p, ctx):
     a = p["amount"] / 100.0; h, w = img.shape[:2]; r = _r(p, ctx); out = img.copy(); col = (np.array(bgr(p["color"])) * 255).astype(np.uint8)
     for _ in range(int(2 + a * 60)):
-        y = int(r.integers(0, h)); th = max(1, int(S(ctx, r.integers(1, 3)))); x0 = int(r.integers(0, w)); ln = int(w * r.uniform(0.05, 0.6) * (0.4 + a)); x1 = min(w, x0 + ln)
+        y = int(r.integers(0, h)); th = max(1, int(S(ctx, r.integers(1, 3)))); x0 = int(r.integers(0, w)); ln = int(w * r.uniform(0.05, 0.6) * (0.4 + a)); x1 = min(w, x0 + ln); th = min(th, h - y)
         nz = r.integers(0, 256, (th, x1 - x0, 1), dtype=np.uint8); out[y:y + th, x0:x1, :3] = (nz * 0.5 + col * 0.5).astype(np.uint8) if p["tinted"] else nz
     return out
 reg("noiseline", G, "Noise line", GP([C("color", "Color", "#ffffff"), B("tinted", "Tint the lines", False)]), fx_noiseline, "Thin lines of noise flash across the picture.", "static lines")
@@ -116,7 +116,7 @@ def fx_deadgpu(img, p, ctx):
             elif k == 1: tile[..., :3] = tile[..., [1, 2, 0]]
             elif k == 2: tile[..., :3] = r.integers(0, 256, 3, dtype=np.uint8)
             elif k == 3: tile[:, ::2, :3] = 255 - tile[:, ::2, :3]
-            else: tile[:] = np.tile(tile[:2], (max(1, tile.shape[0] // 2), 1, 1))[:tile.shape[0]]
+            else: tile[:] = np.tile(tile[:2], ((tile.shape[0] + 1) // 2, 1, 1))[:tile.shape[0]]
     if a > 0.3:
         for _ in range(int(a * 6)): x = int(r.integers(0, w)); ww = int(r.integers(1, max(2, w // 40))); out[:, x:x + ww] = out[:, x:x + 1]
     return out
@@ -141,6 +141,7 @@ reg("pixelsort", G, "Pixel sort", [F("low", "Sort from (brightness)", 20, 0, 100
 
 def fx_sortglitch(img, p, ctx):
     a = p["amount"] / 100.0; h, w = img.shape[:2]; r = _r(p, ctx); out = img.copy(); vert = p["direction"] == "vertical"; n = w if vert else h
+    if min(h, w) < 4: return out
     for _ in range(int(1 + a * 8)):
         s0 = int(r.integers(0, n)); s1 = min(n, s0 + int(n * r.uniform(0.03, 0.25))); lo = r.uniform(0.0, 0.5); hi = min(1.0, lo + r.uniform(0.2, 0.7)); key = ("lum", "hue", "red")[int(r.integers(0, 3))]
         if vert: out[:, s0:s1] = _sort(out[:, s0:s1], lo, hi, key, bool(r.integers(0, 2)), True)

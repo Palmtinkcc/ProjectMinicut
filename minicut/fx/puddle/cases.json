@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"level": 50, "spread": 80, "ripple": 12, "blur": 25, "seed": 4},
+    {"blur": 0, "ripple": 0}
+  ]
+}

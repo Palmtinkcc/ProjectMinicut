@@ -12,7 +12,6 @@ Fast paths of this rewrite:
 """
 from .deps import *
 from .core import *
-from .core import _shift_keys
 
 __all__ = ["WAVE_RATE", "compound_rate", "compound_view", "compound_identity", "inner_layers", "flatten_compounds",
            "compound_wave", "wave_signature", "wave_at"]
@@ -118,9 +117,11 @@ def flatten_compounds(proj):
                 if c["kind"] not in ("audio", "video"): continue
                 s, e = c["start"] + off, c["start"] + off + c["dur"]; s2, e2 = max(s, lo), min(e, hi)
                 if e2 <= s2: continue
-                n = copy.deepcopy(c) if (s2 > s or ancestors) else dict(c)
+                n = copy.deepcopy(c) if (s2 > s or e2 < e - 1e-9 or ancestors) else dict(c)
                 n["start"], n["dur"], n["inp"] = s2, e2 - s2, c["inp"] + src_delta(c, s2 - s)
-                if s2 > s: _shift_keys(n, s2 - s)
+                if s2 > s or e2 < e - 1e-9:
+                    from ..render.fxkeys import cut_keys      # here, not at the top: render imports shared
+                    cut_keys(n, s2 - s, e2 - s)
                 if ancestors: _bake_ancestor_volume(n, ancestors)
                 p.clips.append(n)
 

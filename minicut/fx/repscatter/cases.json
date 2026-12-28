@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 18, "spread": 70, "min": 15, "max": 45, "rot": 30, "drift": 1.5, "seed": 4},
+    {"count": 6, "spread": 30, "seed": 2}
+  ]
+}

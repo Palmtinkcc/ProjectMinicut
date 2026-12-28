@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 5, "distance": 24, "angle": 45, "fade": 60, "tint": "#66ccff"},
+    {"count": 2, "distance": 40, "angle": -135, "fade": 80, "tint": "#ffffff"}
+  ]
+}

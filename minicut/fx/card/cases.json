@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"size": 85, "rx": 25, "ry": 135, "rz": 10, "spin": 0, "persp": 70, "both": false},
+    {"size": 85, "rx": 25, "ry": 135, "rz": 10, "spin": 0, "persp": 70, "both": true}
+  ]
+}

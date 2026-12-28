@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"key": "luma", "low": 10, "high": 65, "soft": 25, "invert": true},
+    {"key": "color", "color": "#28c81e", "tol": 35, "soft": 30, "invert": false},
+    {"key": "color", "color": "#28c81e", "tol": 35, "soft": 30, "invert": true}
+  ]
+}

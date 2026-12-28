@@ -1,4 +1,5 @@
 """Playback and preview control of the main window (seek / play / tick / request a preview frame)."""
+from ..workspace import groupmod
 from ..shared.deps import *
 from ..shared.icons import *
 from .renderer import *
@@ -13,6 +14,8 @@ def _set_playing(v):
 def _follow_playhead(app):
     tl = getattr(app, "timeline", None)
     if not tl or tl.drag or not app.playing: return
+    if tl.hbar.isSliderDown() or tl.vbar.isSliderDown(): return
+    if time.monotonic() < getattr(tl, "_manual_scroll_until", 0.0): return
     x = tl.t2x(app.t); vw = tl.width()
     if x > vw - 30 or x < tl.HEAD:
         tl.hbar.setValue(max(0, int(app.t * tl.pps - (vw - tl.HEAD) * 0.1)))
@@ -23,10 +26,17 @@ class PlaybackMixin:
     def seek(self, t):
         if self._mprev is not None: self.exit_media_preview(clear_selection=True)    # the timeline is used again: leave the media preview
         self.t = max(0, min(float(t), self.proj.duration() if self.proj else 0))
+        self._stalled = False
+        w = getattr(self, "_rworker", None)
+        if w is not None: w.done_t = None
         if self.playing and self.proj:
             tl = getattr(self, "timeline", None)
-            if tl is not None and tl.drag: self.audio.stop(); self.audio_seek_timer.start()   # กำลังลาก: รอหยุดก่อน
-            else: self.audio.start(self.proj, self.t)                                          # คลิกครั้งเดียว: ตามทันที
+            if tl is not None and tl.drag and tl.drag.get("mode") == "scrub":
+                self.audio.stop()
+            elif tl is not None and tl.drag:
+                self.audio.stop(); self.audio_seek_timer.start()   # กำลังลาก: รอหยุดก่อน
+            else:
+                self.audio.start(self.proj, self.t)                # คลิกครั้งเดียว: ตามทันที
         self._adapt_hold = time.monotonic() + 0.8; self._ema = None   # let the first frames after a seek settle
         self._last_tick = time.monotonic()
         self.request_render(); self.refresh_ui()
@@ -100,6 +110,7 @@ class PlaybackMixin:
         if time.monotonic() >= getattr(self, "_fast_until", 0.0): self.request_render()
     def request_render(self):
         if not self.proj or not hasattr(self, "viewport"): return
+        groupmod.sync(self)
         q = self.settings["preview_quality"]
         try:
             from .. import degrade as _dg; _fq = _dg.forced_quality()          # Patch 58: while video memory is nearly full the preview is capped (the setting itself is untouched)

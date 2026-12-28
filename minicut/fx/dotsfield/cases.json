@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"layout": "grid", "spacing": 36, "size": 5, "speed": 1.5, "mode": "over", "opacity": 70},
+    {"layout": "random"}
+  ]
+}

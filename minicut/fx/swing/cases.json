@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"angle": 25, "speed": 1.1, "pivot": 100},
+    {"angle": 40, "speed": 0.4, "pivot": -20}
+  ]
+}

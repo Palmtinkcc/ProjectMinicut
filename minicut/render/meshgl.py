@@ -26,6 +26,7 @@ Safety (same rules as glfx.py: a video editor must never crash because of a driv
   * A rig error alone only switches the Bone2D mesh path off (mesh_ok), the layer compositing goes on.
   * The moderngl context of a thread is shared with glfx.py (one context per thread, reference counted).
 """
+import functools, inspect
 import json
 import os
 import threading
@@ -89,14 +90,19 @@ def status():
 def reset():
     """Forget an earlier failure / crash note and allow GL again (the Test GPU button calls this)."""
     _write({})
+    try: from . import gpupolicy; gpupolicy.clear()
+    except Exception: pass
     with _ST["lock"]:
         _ST["disabled"] = False; _ST["ok"] = False; _ST["status"] = "not started"; _ST["gen"] += 1       # every thread starts its engine again on its next frame
 
 
-def fail(why):
+def fail(why, persist=False):
+    try: from . import gpupolicy; gpupolicy.critical("mesh GPU renderer: %s" % (why,))
+    except Exception: pass
     _errors.report("gpu.meshgl", str(why), fix="the GPU renderer is switched off; the CPU renderer draws from now on")
     _ST["disabled"] = True; _ST["status"] = "off: " + str(why)
-    _write({"status": "failed", "reason": str(why)})
+    if persist:
+        _write({"status": "failed", "reason": str(why)})
     try:
         from .debug_trace import trace_event
         trace_event("meshgl_off", reason=str(why))
@@ -141,6 +147,33 @@ def _give_back(need):
 def _reaped(nbytes, count):
     _errors.report("gpu.leak", "%d GPU objects (%.0f MB) were dropped without release() and are being released" % (count, nbytes / _MB), severity=_errors.MAJOR,
                    fix="released them; a code path forgot release() - send this report")
+
+
+def keep_current(cls):
+    """Every method of a GL engine runs with this thread's moderngl context current.
+    Qt (compositor, Bone2D) makes its own context current on the same thread; without this our GL calls go to that
+    context and fail (framebuffer INCOMPLETE_ATTACHMENT). Only the outermost call switches, and it switches back."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def run(*a, **k):
+            ctx = getattr(_TLS, "ctx", None)
+            if ctx is None or getattr(_TLS, "depth", 0):
+                return fn(*a, **k)
+            _TLS.depth = 1
+            try:
+                ctx.__enter__()
+                try:
+                    return fn(*a, **k)
+                finally:
+                    if getattr(_TLS, "ctx", None) is ctx:          # not if close() just released it
+                        ctx.__exit__(None, None, None)
+            finally:
+                _TLS.depth = 0
+        return run
+    for name, fn in list(vars(cls).items()):
+        if inspect.isfunction(fn):
+            setattr(cls, name, wrap(fn))
+    return cls
 
 
 def acquire_context():
@@ -205,11 +238,16 @@ def _start():
         if first:
             st = _read()
             if st.get("status") == "probing":
-                fail("the program stopped while the GPU renderer was tested last time (Test GPU tries again)")
+                fail("the program stopped while the GPU renderer was tested last time (Test GPU tries again)", persist=True)
                 return None
             if st.get("status") == "failed" and not os.environ.get("MINICUT_MESHGL_FORCE"):
-                _ST["disabled"] = True; _ST["status"] = "off: %s (Test GPU tries again)" % st.get("reason", "failed before")
-                return None
+                if str(st.get("reason", "")).startswith("drawing failed:"):
+                    _write({})
+                else:
+                    try: from . import gpupolicy; gpupolicy.critical("GPU renderer was off since the last run: %s" % (st.get("reason", "failed before"),))
+                    except Exception: pass
+                    _ST["disabled"] = True; _ST["status"] = "off: %s (Test GPU tries again)" % st.get("reason", "failed before")
+                    return None
             _write({"status": "probing"})
         try:
             eng = Engine()
@@ -218,10 +256,12 @@ def _start():
             if first:
                 ok, why = eng.self_test()
                 if not ok:
+                    try: from . import gpupolicy; gpupolicy.critical("GPU renderer self-test failed: %s" % (why,))
+                    except Exception: pass
                     eng.close(); _write({"status": "failed", "reason": why}); _ST["disabled"] = True; _ST["status"] = "off: " + why
                     return None
         except Exception as ex:
-            fail("start-up error: %s" % (ex,)); return None
+            fail("start-up error: %s" % (ex,), persist=True); return None
         _TLS.engine = eng
         if not first: return eng
         _ST["ok"] = True; _ST["mesh_ok"] = bool(eng.mesh_ok)
@@ -260,11 +300,12 @@ class EffectJob:
     """The effect stack of a layer, run on the GPU (render core, step 3): `src` is the picture (a numpy array), a MeshJob or a CompoundJob, `groups` are the
     passes of glfx (built by glfx.build_chain_shape). The source is made on the GPU, the passes run on its texture, and the result is drawn like a picture
     of the same size (.shape): no upload and no read-back for the effect."""
-    __slots__ = ("src", "groups", "W", "H", "shape", "cache", "planes")
+    __slots__ = ("src", "groups", "W", "H", "shape", "cache", "planes", "fx_meta")
 
-    def __init__(self, src, groups, W, H, cache=False, planes=None):
+    def __init__(self, src, groups, W, H, cache=False, planes=None, fx_meta=None):
         self.src = src; self.groups = groups; self.W = int(W); self.H = int(H); self.cache = bool(cache); self.shape = (self.H, self.W, 4)
         self.planes = planes or {}          # name -> (H, W, 1) uint8 array that the passes read as a texture (the mask); the same array object every frame keeps its texture cached
+        self.fx_meta = fx_meta
 
 
 _UNPREMUL = ("#version 330\nin vec2 v_uv; out vec4 o; uniform sampler2D u_in;\n"
@@ -494,6 +535,7 @@ class _SceneGL:
         return self._ranges(ops)
 
 
+@keep_current
 class Engine:
     """Per thread: shaders, texture / scene caches and render targets of one moderngl context."""
 
@@ -622,16 +664,24 @@ class Engine:
             self.rm.note_oom(); self._shrink(); _rp.count("vram_oom")
             return fn()
 
+    @staticmethod
+    def _alive(obj):
+        return obj is not None and type(getattr(obj, "mglo", None)).__name__ != "InvalidObject"
+
     # ───────────── textures of the layers
     def _tex(self, w, h, ch):
         lst = self.pool.get((w, h, ch))
-        if lst:
-            self.n_pool -= 1; return lst.pop()
+        while lst:
+            self.n_pool -= 1
+            cand = lst.pop()
+            if self._alive(cand):
+                return cand
         t = self._alloc(lambda: self.ctx.texture((w, h), ch, alignment=1))
         t.repeat_x = False; t.repeat_y = False
         return t
 
     def _free(self, t, key):
+        if not self._alive(t): return
         self.pool.setdefault(key, []).append(t); self.n_pool += 1
         while self.n_pool > 6:                               # sizes change (a resize): drop the oldest unused ones
             for k in list(self.pool):
@@ -656,7 +706,7 @@ class Engine:
         h, w = img.shape[:2]; ch = img.shape[2]; key = (w, h, ch)
         if cache:
             ent = self.texes.get(id(img))
-            if ent is not None and ent[0]() is img and (ent[2] or not mip):
+            if ent is not None and ent[0]() is img and (ent[2] or not mip) and self._alive(ent[1]):
                 self.texes.move_to_end(id(img)); self._pinned.add(id(ent[1])); _rp.count("tex_hit"); return ent[1], None
             if ent is not None:
                 self._drop(id(img))
@@ -928,11 +978,26 @@ class Engine:
             st = _Tex(tex, w, h, img.shape[2])
         extra = {}
         for name, plane in job.planes.items():
-            mt, back = self._layer_tex(plane, False, True); extra[name] = _Tex(mt, plane.shape[1], plane.shape[0], 1)
+            mt, back = self._layer_tex(plane, False, True); extra[name] = _Tex(mt, plane.shape[1], plane.shape[0], plane.shape[2] if plane.ndim == 3 else 1)
             if back is not None: temps.append((mt, back))
+        _g_off = 1 if isinstance(s, (MeshJob, CompoundJob)) else 0
+        _gtimes = [] if job.fx_meta and job.fx_meta.get("fx") else None
         with _rp.gpu_timer(self.ctx, "gpu:effects"):
-            main = fe.run_tex(st, groups, extra)
-        effs.append((fe, main)); _rp.end("draw:effects", _t0); _rp.count("effect_gpu_nodes")
+            main = fe.run_tex(st, groups, extra, group_times=_gtimes)
+        if _gtimes is not None:
+            try:
+                from . import devstats as _DS
+                fx_list = job.fx_meta["fx"]; n_fx = max(1, len(fx_list)); cpu_each = float(job.fx_meta.get("prep_ms", 0.0)) / n_fx
+                for idx, e_item in enumerate(fx_list):
+                    gi = idx + _g_off
+                    gpu_ms = _gtimes[gi] if gi < len(_gtimes) else 0.0
+                    tot_ms = cpu_each + gpu_ms
+                    gp = (100.0 * gpu_ms / tot_ms) if tot_ms > 1e-6 else 100.0
+                    _DS.note_detail(e_item, "GPU", tot_ms, 100.0 - gp, gp)
+            except Exception: pass
+        if main is not st:
+            effs.append((fe, main))
+        _rp.end("draw:effects", _t0); _rp.count("effect_gpu_nodes")
         return main
 
     def _comp_back(self, job, res):

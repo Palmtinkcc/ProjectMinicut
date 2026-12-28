@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"shape": "rect", "round": 40, "cx": 15, "cy": -10, "color": "#220033", "multiply": true},
+    {"size": 70, "feather": 80, "round": 20, "strength": 90, "color": "#ff8800", "multiply": false}
+  ]
+}

@@ -634,6 +634,8 @@ class GpuState:
         self.status          = "testing ..."
 
     def fail(self, why):
+        try: from . import gpupolicy; gpupolicy.critical("OpenGL compositor: %s" % (why,))
+        except Exception: pass
         self.disabled = True
         self.status   = "off: " + why
         _write({"status": "failed", "reason": why})

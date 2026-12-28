@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {"kind": "reeded", "size": 24, "strength": 10, "frost": 0, "shine": 50},
+    {"kind": "reeded", "size": 18, "strength": 12, "frost": 16, "shine": 40},
+    {"kind": "frosted"},
+    {"kind": "bumpy"}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"drops": 8, "amount": 18, "length": 16, "shade": 80, "speed": 1.4, "seed": 4},
+    {"amount": 0, "shade": 0}
+  ]
+}

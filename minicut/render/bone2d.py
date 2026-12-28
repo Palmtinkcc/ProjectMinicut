@@ -69,6 +69,12 @@ def fix_rig(r):
         m = p.get("mesh")
         if isinstance(m, dict) and m.get("v") and m.get("t") and len(m.get("uv", [])) == len(m["v"]):
             if len(m.get("w") or []) != len(m["v"]): m["w"] = [[] for _ in m["v"]]
+            n = len(m["v"]); es = []
+            for a, b in (m.get("e") or _edges_of(m["t"])):
+                a, b = int(a), int(b)
+                if a == b or a < 0 or b < 0 or a >= n or b >= n: continue
+                es.append([min(a, b), max(a, b)])
+            m["e"] = es or _edges_of(m["t"])
         else: p.pop("mesh", None)
     ids = {b["id"] for b in r["bones"]}; pids = {p["id"] for p in r["parts"]}
     for p in r["parts"]:
@@ -254,6 +260,33 @@ def image_entry_array(bgra):
     return {"name": "layer", "png": base64.b64encode(buf.tobytes()).decode("ascii")}
 
 
+def _straight_alpha(img_premul):
+    """Premultiplied BGRA -> straight BGRA (what image_entry_array expects)."""
+    a = img_premul[..., 3:4].astype(np.float32)
+    rgb = (img_premul[..., :3].astype(np.float32) * 255.0 / np.maximum(a, 1.0)).clip(0, 255).astype(np.uint8)
+    return np.concatenate([rgb, img_premul[..., 3:4]], 2)
+
+
+def cut_part(r, p, poly_image_px):
+    """Split part p along a polygon (image px, a simple loop). The pixels inside become a new part at the same place, bound to the same bone, above the original, and are removed from the original picture. Returns the new part (or None)."""
+    img = _decode(r["images"][p["img"]], cache=False)
+    if img is None: return None
+    ih, iw = img.shape[:2]
+    poly = np.round(np.array([[float(x), float(y)] for x, y in poly_image_px], np.float32)).astype(np.int32)
+    if len(poly) < 3: return None
+    mask = np.zeros((ih, iw), np.uint8); cv2.fillPoly(mask, [poly], 255)
+    if int(mask.sum()) == 0: return None
+    new_img = img.copy(); new_img[mask == 0] = (0, 0, 0, 0)
+    orig_img = img.copy(); orig_img[mask > 0] = (0, 0, 0, 0)
+    r["images"][p["img"]] = image_entry_array(_straight_alpha(orig_img))
+    iid = new_id(); r["images"][iid] = image_entry_array(_straight_alpha(new_img))
+    np_ = copy.deepcopy(p); np_["id"] = new_id(); np_["img"] = iid; np_["name"] = p["name"] + " cut"
+    np_["z"] = max((int(q.get("z", 0)) for q in r["parts"]), default=-1) + 1
+    np_.pop("mesh", None); p.pop("mesh", None)
+    r["parts"].append(np_)
+    return np_
+
+
 def image_entry(path):
     """An "images" entry made from a picture file (PNG inside), plus its size. None when the file cannot be read."""
     try: data = np.fromfile(path, np.uint8); img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
@@ -268,17 +301,48 @@ def image_entry(path):
 
 
 # ───────────────────────── mesh & skin weights ─────────────────────────
-def _alpha_mask(r, p, grow=0, pad=0):
-    """Where the picture is not transparent, grown by `grow` px, on a canvas that is `pad` px larger on every side (so the mesh can reach past the edge)."""
-    img = _decode(r["images"][p["img"]]); m = (img[..., 3] > 16).astype(np.uint8) * 255
+def _alpha_mask(r, p, grow=0, pad=0, alpha=16):
+    """Where the picture is not transparent (alpha > `alpha`), grown by `grow` px, on a canvas that is `pad` px larger on every side."""
+    img = _decode(r["images"][p["img"]]); m = (img[..., 3] > int(alpha)).astype(np.uint8) * 255
     if pad > 0: m = cv2.copyMakeBorder(m, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
-    if grow > 0: m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1)))
+    if grow > 0: m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(grow) + 1, 2 * int(grow) + 1)))
     return m
 
 
-def _triangulate(pts, mask):
-    """Delaunay triangles of pts (image px) whose middle lies on the picture. Returns [[i, j, k]]."""
-    ih, iw = mask.shape[:2]; sd = cv2.Subdiv2D((0, 0, iw + 2, ih + 2)); key = {}
+def _tri_edges(t):
+    """The 3 undirected edges (sorted index pairs) of a triangle [i, j, k]."""
+    a, b, c = int(t[0]), int(t[1]), int(t[2])
+    return ((min(a, b), max(a, b)), (min(a, c), max(a, c)), (min(b, c), max(b, c)))
+
+
+def _edges_of(t):
+    """Every unique edge of a triangulation, as [[a, b]] (a < b), sorted."""
+    es = set()
+    for tri in t:
+        for e in _tri_edges(tri): es.add(e)
+    return [[a, b] for a, b in sorted(es)]
+
+
+def _orient(a, b, c):
+    """Signed 2x area of (a,b,c); > 0 means ccw."""
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _seg_proper_intersect(p, q, r, s):
+    """True when open segments p-q and r-s cross strictly (an interior crossing, not a touch)."""
+    d1 = _orient(p, q, r); d2 = _orient(p, q, s); d3 = _orient(r, s, p); d4 = _orient(r, s, q)
+    return ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0))
+
+
+def _point_in_tri(p, a, b, c):
+    d1 = _orient(a, b, p); d2 = _orient(b, c, p); d3 = _orient(c, a, p)
+    neg = (d1 < 0) or (d2 < 0) or (d3 < 0); pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
+    return not (neg and pos)
+
+
+def _delaunay_all(pts, iw, ih):
+    """Delaunay triangles of pts (image px) over the whole convex hull. Returns [[i, j, k]] (no mask filtering)."""
+    sd = cv2.Subdiv2D((0, 0, iw + 2, ih + 2)); key = {}
     for i, (x, y) in enumerate(pts):
         x = float(min(max(x, 0.5), iw + 0.5)); y = float(min(max(y, 0.5), ih + 0.5))
         k = (round(float(np.float32(x)), 1), round(float(np.float32(y)), 1))
@@ -294,58 +358,363 @@ def _triangulate(pts, mask):
         if None in idx or len(set(idx)) < 3: continue
         P = np.array([pts[i] for i in idx], np.float64); area = 0.5 * abs((P[1, 0] - P[0, 0]) * (P[2, 1] - P[0, 1]) - (P[2, 0] - P[0, 0]) * (P[1, 1] - P[0, 1]))
         if area < 0.5: continue
-        cx, cy = int(P[:, 0].mean()), int(P[:, 1].mean())
+        out.append(idx)
+    return out
+
+
+def _ear_clip(poly, pts):
+    """Triangulate a simple polygon (list of vertex indices, no holes) by ear clipping. Returns [[i, j, k]]."""
+    verts = list(poly)
+    area2 = 0.0
+    for i in range(len(verts)):
+        x1, y1 = pts[verts[i]]; x2, y2 = pts[verts[(i + 1) % len(verts)]]
+        area2 += x1 * y2 - x2 * y1
+    if area2 < 0: verts.reverse()
+    idx = list(verts); out = []; guard = 0
+    while len(idx) > 3 and guard < 20000:
+        guard += 1; L = len(idx); found = False
+        for i in range(L):
+            p0 = idx[(i - 1) % L]; p1 = idx[i]; p2 = idx[(i + 1) % L]
+            if _orient(pts[p0], pts[p1], pts[p2]) <= 0: continue
+            if any(_point_in_tri(pts[j], pts[p0], pts[p1], pts[p2]) for j in idx if j not in (p0, p1, p2)): continue
+            out.append([p0, p1, p2]); del idx[i]; found = True; break
+        if not found:
+            for i in range(1, len(idx) - 1): out.append([idx[0], idx[i], idx[i + 1]])
+            idx = []
+    if len(idx) == 3: out.append(list(idx))
+    return out
+
+
+def _force_edge(tri, pts, a, b):
+    """Insert edge (a, b) into a triangulation (list of [i, j, k]) by removing the crossing edges and retriangulating the cavity. Returns the new triangle list."""
+    n = len(pts); edge_to_tri = {}
+    for ti, t in enumerate(tri):
+        for e in _tri_edges(t): edge_to_tri.setdefault(e, []).append(ti)
+    eab = (min(a, b), max(a, b))
+    if eab in edge_to_tri: return tri
+    A = pts[a]; B = pts[b]
+    crossing = []
+    for (u, v) in list(edge_to_tri.keys()):
+        if u == a or v == a or u == b or v == b: continue
+        if _seg_proper_intersect(A, B, pts[u], pts[v]): crossing.append((u, v))
+    if not crossing: return tri
+    crossing_set = set(crossing)
+    removed = set()
+    for e in crossing: removed.update(edge_to_tri.get(e, ()))
+    bnd = set()
+    for ti in removed:
+        for e in _tri_edges(tri[ti]):
+            if e in crossing_set: continue
+            if sum(1 for tj in edge_to_tri.get(e, ()) if tj in removed) == 1: bnd.add(e)
+    adj = {}
+    for (u, v) in bnd:
+        adj.setdefault(u, []).append(v); adj.setdefault(v, []).append(u)
+    na = adj.get(a, [])
+    if len(na) < 2: return tri
+    def walk(start, first):
+        path = [start, first]; prev, cur = start, first
+        while cur != b:
+            nxts = [x for x in adj.get(cur, []) if x != prev]
+            if not nxts: return None
+            nxt = nxts[0]; path.append(nxt); prev, cur = cur, nxt
+        return path
+    p1 = walk(a, na[0]); p2 = walk(a, na[1])
+    if p1 is None or p2 is None: return tri
+    out = [tri[ti] for ti in range(len(tri)) if ti not in removed]
+    for chain in (p1, p2):
+        if len(chain) >= 3: out.extend(_ear_clip(chain, pts))
+    return out
+
+
+def _triangulate_constrained(pts, mask, edges):
+    """Delaunay of pts, then insert every constraint edge, then keep only triangles whose middle lies on the picture (no cross-gap joins)."""
+    ih, iw = mask.shape[:2]
+    tri = _delaunay_all(pts, iw, ih)
+    for a, b in edges:
+        if a != b: tri = _force_edge(tri, pts, a, b)
+    keep = []
+    for idx in tri:
+        P = np.array([pts[i] for i in idx], np.float64); cx, cy = int(P[:, 0].mean()), int(P[:, 1].mean())
+        if 0 <= cx < iw and 0 <= cy < ih and mask[cy, cx] > 0: keep.append(idx)
+    # never drop an explicit edge: re-add its supporting triangle(s) when the mask filter cut it away
+    have = set()
+    for idx in keep:
+        for e in _tri_edges(idx): have.add(e)
+    for a, b in edges:
+        e = (min(a, b), max(a, b))
+        if e in have: continue
+        for idx in tri:
+            if e in _tri_edges(idx) and idx not in keep: keep.append(idx)
+    return keep
+
+
+def _triangulate(pts, mask):
+    """Delaunay triangles of pts (image px) whose middle lies on the picture. Returns [[i, j, k]]."""
+    ih, iw = mask.shape[:2]; out = []
+    for idx in _delaunay_all(pts, iw, ih):
+        P = np.array([pts[i] for i in idx], np.float64); cx, cy = int(P[:, 0].mean()), int(P[:, 1].mean())
         if 0 <= cx < iw and 0 <= cy < ih and mask[cy, cx] > 0: out.append(idx)
     return out
 
 
-def build_mesh(r, p, density=5.0):
-    """Auto mesh: points on the outline of the picture (a little outside it, corners kept) and inside it, joined into triangles. density 1..10.
-    uv / v are in picture px measured from the centre (edge coordinates: the picture spans -w/2 .. w/2)."""
+MESH_PRESETS = {
+    # `div` = how many dots across the longer side (dot spacing scales with the picture); the rest are px.
+    "Standard": {"div": 55.0, "dot_inner_scale": 1.5, "margin_outer": 2.0, "margin_inner": 0.0, "min_margin": 0.0, "min_boundary_pts": 0, "alpha": 16},
+    "Fine": {"div": 110.0, "dot_inner_scale": 1.5, "margin_outer": 1.0, "margin_inner": 0.0, "min_margin": 0.0, "min_boundary_pts": 0, "alpha": 16},
+    "Ultra-fine": {"div": 220.0, "dot_inner_scale": 1.5, "margin_outer": 0.0, "margin_inner": 0.0, "min_margin": 0.0, "min_boundary_pts": 0, "alpha": 16},
+}
+DEFAULT_MESH_PARAMS = dict(MESH_PRESETS["Standard"])
+
+
+def preset_to_params(name, ih, iw):
+    """A built-in preset resolved to explicit pixel values (dot intervals, margins, …)."""
+    pr = dict(MESH_PRESETS.get(name) or {})
+    q = _build_mesh_params(pr, ih, iw)
+    return {"dot_outer": q["step_outer"], "dot_inner": q["step_inner"], "margin_outer": q["margin_outer"],
+            "margin_inner": q["margin_inner"], "min_margin": q["min_margin"], "min_boundary_pts": q["min_boundary_pts"], "alpha": q["alpha"]}
+
+
+def _build_mesh_params(params, ih, iw):
+    """Resolve a Live2D-style parameter dict into concrete pixel values. Accepts a legacy density float too."""
+    if isinstance(params, (int, float)):                                                       # legacy density 1..10
+        params = {"div": 3.0 + 2.2 * float(params), "margin_outer": None}
+    pr = dict(DEFAULT_MESH_PARAMS); pr.update(params or {})
+    step_outer = float(pr.get("dot_outer") or 0.0)
+    if step_outer <= 0: step_outer = max(iw, ih) / max(1.0, float(pr.get("div", 55.0)))
+    step_inner = float(pr.get("dot_inner") or 0.0)
+    if step_inner <= 0: step_inner = step_outer * float(pr.get("dot_inner_scale", 1.5))
+    margin_outer = pr.get("margin_outer")
+    margin_outer = float(margin_outer) if margin_outer is not None else max(1.0, step_outer * 0.22)
+    return {"step_outer": step_outer, "step_inner": step_inner, "margin_outer": margin_outer,
+            "margin_inner": float(pr.get("margin_inner") or 0.0), "min_margin": float(pr.get("min_margin") or 0.0),
+            "min_boundary_pts": int(pr.get("min_boundary_pts") or 0), "alpha": int(pr.get("alpha", 16))}
+
+
+def build_mesh(r, p, params=None):
+    """Auto mesh (Live2D style): points on the outline (following the real pixels, extended by the boundary margin) and inside it, joined into triangles.
+    `params` is a dict (see MESH_PRESETS) or a legacy density float. uv / v are in picture px measured from the centre."""
     img = _decode(r["images"][p["img"]]); ih, iw = img.shape[:2]
-    step = max(8.0, max(iw, ih) / (3.0 + 2.2 * float(density)))
-    for _ in range(8):
-        margin = max(2, int(step * 0.22)); pad = margin + 3; m = _alpha_mask(r, p, margin, pad); pts = []; ph, pw = m.shape[:2]
-        cnts, _h = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)       # CCOMP: the edges of holes inside the picture get points too (else a triangle spanning a hole is dropped together with the picture under it)
+    q = _build_mesh_params(params, ih, iw)
+    step_o, step_i = q["step_outer"], q["step_inner"]; m_outer, m_inner = q["margin_outer"], q["margin_inner"]
+    alpha = q["alpha"]; min_margin = q["min_margin"]; min_bnd = q["min_boundary_pts"]
+    pad = int(math.ceil(max(m_outer, m_inner))) + 3
+    m = _alpha_mask(r, p, int(round(m_outer)), pad, alpha)
+    ph, pw = m.shape[:2]; pts = []
+    cnts, _h = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)       # CCOMP: holes get points too, so no triangle spans a hole
+    bnd_count = 0
+    for c in cnts:
+        if cv2.contourArea(c) < step_o * step_o * 0.4: continue
+        ap = cv2.approxPolyDP(c, max(1.0, step_o * 0.06), True)[:, 0, :].astype(np.float64)
+        for k in range(len(ap)):
+            a_, b_ = ap[k], ap[(k + 1) % len(ap)]; n = max(1, int(round(float(np.hypot(*(b_ - a_))) / step_o)))
+            for j in range(n): pts.append(tuple(a_ + (b_ - a_) * (j / n))); bnd_count += 1
+    # minimum number of boundary points: resample the outline finer when it is too sparse
+    if min_bnd > 0 and 0 < bnd_count < min_bnd:
+        step_o *= bnd_count / float(min_bnd); pts = []; bnd_count = 0
         for c in cnts:
-            if cv2.contourArea(c) < step * step * 0.4: continue
-            ap = cv2.approxPolyDP(c, max(1.0, step * 0.06), True)[:, 0, :].astype(np.float64)       # the corners are kept
+            if cv2.contourArea(c) < step_o * step_o * 0.4: continue
+            ap = cv2.approxPolyDP(c, max(1.0, step_o * 0.06), True)[:, 0, :].astype(np.float64)
             for k in range(len(ap)):
-                a_, b_ = ap[k], ap[(k + 1) % len(ap)]; n = max(1, int(round(float(np.hypot(*(b_ - a_))) / step)))
-                for j in range(n): pts.append(tuple(a_ + (b_ - a_) * (j / n)))
-        dist = cv2.distanceTransform(m, cv2.DIST_L2, 3)
-        for y in np.arange(pad + step * 0.5, ph - pad, step):
-            for x in np.arange(pad + step * 0.5, pw - pad, step):
-                if dist[int(y), int(x)] > step * 0.55: pts.append((float(x), float(y)))
-        if len(pts) <= 700: break
-        step *= 1.25
+                a_, b_ = ap[k], ap[(k + 1) % len(ap)]; n = max(1, int(round(float(np.hypot(*(b_ - a_))) / step_o)))
+                for j in range(n): pts.append(tuple(a_ + (b_ - a_) * (j / n))); bnd_count += 1
+    dist = cv2.distanceTransform(m, cv2.DIST_L2, 3)
+    for y in np.arange(pad + step_i * 0.5, ph - pad, step_i):
+        for x in np.arange(pad + step_i * 0.5, pw - pad, step_i):
+            if dist[int(y), int(x)] > step_i * 0.55: pts.append((float(x), float(y)))
+    if min_margin > 0 and pts:                                     # keep the mesh away from the texture edge
+        keep = [(x, y) for x, y in pts if min_margin <= x - pad <= iw - min_margin and min_margin <= y - pad <= ih - min_margin]
+        if len(keep) >= 4: pts = keep
     if len(pts) < 3:
         pad = 0; m = np.full((ih, iw), 255, np.uint8); pts = [(0.5, 0.5), (iw - 0.5, 0.5), (iw - 0.5, ih - 0.5), (0.5, ih - 0.5)]
     tri = _triangulate(pts, m)
     if not tri:
         pad = 0; pts = [(0.0, 0.0), (iw, 0.0), (iw, ih), (0.0, ih)]; tri = [[0, 1, 2], [0, 2, 3]]
     uv = [[float(x - pad + 0.5 - iw / 2.0), float(y - pad + 0.5 - ih / 2.0)] for x, y in pts] if pad else [[float(x - iw / 2.0), float(y - ih / 2.0)] for x, y in pts]
-    return {"uv": uv, "v": copy.deepcopy(uv), "t": tri, "w": [[] for _ in uv]}
+    return {"uv": uv, "v": copy.deepcopy(uv), "t": tri, "e": _edges_of(tri), "w": [[] for _ in uv]}
 
 
 def retriangulate(r, p):
-    """Join the vertices of the mesh again (after one was added or removed). Weights of kept vertices are kept."""
-    m = p["mesh"]; img = _decode(r["images"][p["img"]]); ih, iw = img.shape[:2]; grow = max(2, int(max(iw, ih) * 0.03)); pad = grow + 3
-    pts = [(u + iw / 2.0 + pad - 0.5, v + ih / 2.0 + pad - 0.5) for u, v in m["uv"]]; tri = _triangulate(pts, _alpha_mask(r, p, grow, pad))
-    if tri: m["t"] = tri
+    """Join the vertices of the mesh again, keeping the explicit edges and only connecting points that lie inside the picture (no cross-gap joins). Weights of kept vertices are kept."""
+    m = p["mesh"]; img = _decode(r["images"][p["img"]]); ih, iw = img.shape[:2]; grow = 2; pad = 3
+    pts = [(u + iw / 2.0 + pad - 0.5, v + ih / 2.0 + pad - 0.5) for u, v in m["uv"]]
+    edges = [[int(min(a, b)), int(max(a, b))] for a, b in (m.get("e") or _edges_of(m.get("t") or [])) if a != b]
+    tri = _triangulate_constrained(pts, _alpha_mask(r, p, grow, pad), edges)
+    if tri:
+        m["t"] = tri
+        m["e"] = _edges_of(tri)
 
 
-def mesh_add_vertex(r, p, lx, ly):
-    """Add a vertex at (lx, ly) (centred picture px). Its weights are copied from the nearest vertex."""
+def mesh_add_vertex(r, p, lx, ly, links=None):
+    """Add a vertex at (lx, ly) (centred picture px). Its weights are copied from the nearest vertex. links: extra vertices to connect by explicit edges."""
     m = p["mesh"]; uv = np.array(m["uv"]); j = int(np.argmin(((uv - [lx, ly]) ** 2).sum(1)))
-    m["uv"].append([lx, ly]); m["v"].append([lx, ly]); m["w"].append(copy.deepcopy(m["w"][j])); retriangulate(r, p)
+    m["uv"].append([lx, ly]); m["v"].append([lx, ly]); m["w"].append(copy.deepcopy(m["w"][j]))
+    n = len(m["uv"]) - 1
+    e = [list(x) for x in (m.get("e") or _edges_of(m.get("t") or []))]
+    targets = [j] + ([int(k) for k in links if 0 <= int(k) < n] if links else [])
+    for k in targets:
+        if 0 <= k < n: e.append([min(k, n), max(k, n)])
+    m["e"] = [list(x) for x in sorted(set(tuple(sorted(ee)) for ee in e))]
+    retriangulate(r, p)
 
 
 def mesh_del_vertices(r, p, idx):
-    m = p["mesh"]; keep = [i for i in range(len(m["uv"])) if i not in set(idx)]
+    m = p["mesh"]; idx = set(idx); keep = [i for i in range(len(m["uv"])) if i not in idx]
     if len(keep) < 4: return
+    remap = {old: new for new, old in enumerate(keep)}
     for k in ("uv", "v", "w"): m[k] = [m[k][i] for i in keep]
+    e = []
+    for a, b in (m.get("e") or _edges_of(m.get("t") or [])):
+        if a in idx or b in idx: continue
+        a, b = remap[a], remap[b]
+        if a != b: e.append([min(a, b), max(a, b)])
+    m["e"] = e
     retriangulate(r, p)
+
+
+def boundary_edges(t):
+    """Edges shared by exactly one triangle (the outer perimeter of a triangulation)."""
+    from collections import Counter
+    c = Counter()
+    for tri in t:
+        for e in _tri_edges(tri): c[e] += 1
+    return [[a, b] for (a, b), n in c.items() if n == 1]
+
+
+def auto_connect(r, p, protect_exterior=False):
+    """Join the vertices again (Ctrl+R). protect_exterior keeps the outer perimeter edges and only retriangulates inside."""
+    m = p["mesh"]; img = _decode(r["images"][p["img"]]); ih, iw = img.shape[:2]; grow = 2; pad = 3
+    pts = [(u + iw / 2.0 + pad - 0.5, v + ih / 2.0 + pad - 0.5) for u, v in m["uv"]]
+    edges = boundary_edges(m.get("t") or []) if protect_exterior else []
+    tri = _triangulate_constrained(pts, _alpha_mask(r, p, grow, pad), edges)
+    if tri:
+        m["t"] = tri
+        m["e"] = _edges_of(tri)
+
+
+def uncovered_mask(r, p, alpha=16):
+    """Boolean mask (image size) of pixels that are opaque (alpha > alpha) but not covered by any mesh triangle."""
+    img = _decode(r["images"][p["img"]]); ih, iw = img.shape[:2]; m = p["mesh"]
+    opaque = (img[..., 3] > int(alpha)).astype(np.uint8)
+    cov = np.zeros((ih, iw), np.uint8)
+    uv = np.asarray(m["uv"], np.float64)
+    for a, b, c in m["t"]:
+        poly = np.round(uv[[a, b, c]] + [iw / 2.0, ih / 2.0]).astype(np.int32)
+        cv2.fillConvexPoly(cov, poly, 1)
+    return (opaque & (cov == 0)).astype(bool)
+
+
+def fill_uncovered(r, p, step=None, alpha=16):
+    """Add vertices inside opaque-but-uncovered regions and retriangulate a copy of the mesh. Returns (points_added, proposed_mesh_or_None)."""
+    gap = uncovered_mask(r, p, alpha)
+    if not gap.any(): return 0, None
+    ih, iw = gap.shape; m = p["mesh"]; uv = np.asarray(m["uv"], np.float64)
+    if step is None: step = max(3.0, min(iw, ih) / 80.0)
+    nlab, labels, stats, _ = cv2.connectedComponentsWithStats(gap.astype(np.uint8), 8)
+    new = []
+    for i in range(1, nlab):
+        x, y, w, h, area = stats[i]
+        if area < step * step * 0.6: continue
+        for yy in np.arange(y + step * 0.5, y + h, step):
+            for xx in np.arange(x + step * 0.5, x + w, step):
+                if int(yy) < ih and int(xx) < iw and labels[int(yy), int(xx)] == i: new.append((xx - iw / 2.0, yy - ih / 2.0))
+    if not new: return 0, None
+    pc = copy.deepcopy(p); mm = pc["mesh"]
+    for px, py in new:
+        j = int(np.argmin(((uv - [px, py]) ** 2).sum(1)))
+        mm["uv"].append([float(px), float(py)]); mm["v"].append([float(px), float(py)]); mm["w"].append(copy.deepcopy(mm["w"][j]))
+    try: retriangulate(r, pc)
+    except Exception as ex: print("fill_uncovered: retriangulate failed:", ex)
+    return len(new), pc["mesh"] if pc["mesh"].get("t") else None
+
+
+def delete_edge(r, p, a, b):
+    """Remove one edge and retriangulate the surrounding area without it."""
+    m = p["mesh"]; e = (min(int(a), int(b)), max(int(a), int(b)))
+    m["e"] = [list(x) for x in (m.get("e") or _edges_of(m.get("t") or [])) if tuple(sorted(x)) != e]
+    retriangulate(r, p)
+
+
+def quarter_mesh(r, p):
+    """Split every triangle into 4 by its edge midpoints (keeps the shape)."""
+    m = p["mesh"]; edge_mid = {}
+    def mid(a, b):
+        e = (min(a, b), max(a, b))
+        if e not in edge_mid:
+            edge_mid[e] = len(m["uv"]); m["uv"].append([(m["uv"][a][0] + m["uv"][b][0]) / 2.0, (m["uv"][a][1] + m["uv"][b][1]) / 2.0]); m["v"].append([m["uv"][-1][0], m["uv"][-1][1]]); m["w"].append(copy.deepcopy(m["w"][a]))
+        return edge_mid[e]
+    new_t = []
+    for a, b, c in m["t"]:
+        ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+        new_t += [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+    m["t"] = new_t; m["e"] = _edges_of(new_t)
+
+
+def merge_vertices(r, p, indices):
+    """Merge the given vertices into one at their centroid."""
+    m = p["mesh"]; idx = sorted(set(int(i) for i in indices))
+    if len(idx) < 2: return
+    uv = np.asarray(m["uv"], float); cx, cy = float(uv[idx, 0].mean()), float(uv[idx, 1].mean())
+    i0 = idx[0]; drop = set(idx[1:])
+    m["uv"][i0] = [cx, cy]; m["v"][i0] = [cx, cy]
+    keep = [i for i in range(len(m["uv"])) if i not in drop]; remap = {old: new for new, old in enumerate(keep)}
+    for k in ("uv", "v", "w"): m[k] = [m[k][i] for i in keep]
+    e = []
+    for a, b in (m.get("e") or _edges_of(m.get("t") or [])):
+        if a in drop or b in drop: continue
+        a, b = remap[a], remap[b]
+        if a != b: e.append([min(a, b), max(a, b)])
+    m["e"] = e
+    retriangulate(r, p)
+
+
+def mirror_mesh(r, p, axis="x"):
+    """Mirror the whole mesh about the vertical (axis="x") or horizontal (axis="y") centre line."""
+    m = p["mesh"]
+    for i in range(len(m["uv"])):
+        m["uv"][i][0] = -m["uv"][i][0] if axis == "x" else m["uv"][i][0]
+        m["uv"][i][1] = -m["uv"][i][1] if axis == "y" else m["uv"][i][1]
+        m["v"][i] = list(m["uv"][i])
+
+
+def subdivide_edges(r, p, edge_pairs):
+    """Add a point at the middle of each given edge and split its triangles (keeps the shape, no cracks)."""
+    m = p["mesh"]; targets = set(tuple(sorted((int(a), int(b)))) for a, b in edge_pairs)
+    if not targets: return
+    edge_mid = {}
+    def mid(a, b):
+        e = (min(a, b), max(a, b))
+        if e not in edge_mid:
+            edge_mid[e] = len(m["uv"]); m["uv"].append([(m["uv"][a][0] + m["uv"][b][0]) / 2.0, (m["uv"][a][1] + m["uv"][b][1]) / 2.0]); m["v"].append([m["uv"][-1][0], m["uv"][-1][1]]); m["w"].append(copy.deepcopy(m["w"][a]))
+        return edge_mid[e]
+    new_t = []
+    for a, b, c in m["t"]:
+        e_ab, e_bc, e_ca = (min(a, b), max(a, b)), (min(b, c), max(b, c)), (min(c, a), max(c, a))
+        split = [e for e in (e_ab, e_bc, e_ca) if e in targets]
+        if not split:
+            new_t.append([a, b, c]); continue
+        order = [a]
+        if e_ab in split: order.append(mid(a, b))
+        order.append(b)
+        if e_bc in split: order.append(mid(b, c))
+        order.append(c)
+        if e_ca in split: order.append(mid(c, a))
+        new_t.extend(_ear_clip(order, m["uv"]))
+    m["t"] = new_t; m["e"] = _edges_of(new_t)
+
+
+def remove_triangles(r, p, tri_indices):
+    """Remove the given triangles (and any vertex left with no triangle) — clears a region of the mesh."""
+    m = p["mesh"]; drop = set(int(i) for i in tri_indices)
+    keep_tri = [t for i, t in enumerate(m["t"]) if i not in drop]
+    used = set()
+    for t in keep_tri: used.update(t)
+    if len(used) < 4: return
+    drop_v = [i for i in range(len(m["uv"])) if i not in used]
+    if drop_v:
+        keep = [i for i in range(len(m["uv"])) if i in used]; remap = {old: new for new, old in enumerate(keep)}
+        for k in ("uv", "v", "w"): m[k] = [m[k][i] for i in keep]
+        keep_tri = [[remap[a], remap[b], remap[c]] for a, b, c in keep_tri]
+    m["t"] = keep_tri; m["e"] = _edges_of(keep_tri)
 
 
 def seg_dist(pts, a, b):

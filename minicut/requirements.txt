@@ -5,3 +5,6 @@ Pillow
 imageio-ffmpeg
 moderngl
 psutil
+onnxruntime; python_version < "3.15"
+pywhispercpp
+pythainlp

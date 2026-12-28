@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 80, "length": 90, "threshold": 40, "cx": 30, "cy": 40},
+    {"amount": 0}
+  ]
+}

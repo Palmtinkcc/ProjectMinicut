@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"strength": 24, "blur": 2.5, "flip": true, "amount": 75},
+    {"blur": 0, "amount": 0}
+  ]
+}

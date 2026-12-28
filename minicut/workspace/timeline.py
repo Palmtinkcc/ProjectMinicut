@@ -1,5 +1,8 @@
 """Timeline: tracks, clips, keyframes, box selection, snapping, context menu."""
+import time, math
+from .toolwheel import open_wheel
 from ..shared.deps import *
+from .keytracks import time_layers, stack_offsets, layer_keys, tracks
 from ..shared.icons import *
 from ..shared.theme import *
 from ..shared import marks as MK
@@ -21,10 +24,18 @@ class Timeline(QWidget):
     def RULER(self): return int(UI["tl_ruler_h"])
     def __init__(self, app):
         super().__init__(); self.app = app; self.pps = 80.0; self.xoff = 0; self.yoff = 0
-        self.hbar = QScrollBar(Qt.Horizontal); self.vbar = QScrollBar(Qt.Vertical)
+        self.hbar = QScrollBar(Qt.Horizontal); self.hbar.setObjectName("TimelineHBar"); self.vbar = QScrollBar(Qt.Vertical)
         self.hbar.valueChanged.connect(lambda v: (setattr(self, "xoff", v), self.update()))
         self.vbar.valueChanged.connect(lambda v: (setattr(self, "yoff", v), self.update()))
+        self.hbar.sliderPressed.connect(self._mark_manual_scroll)
+        self.hbar.sliderMoved.connect(self._mark_manual_scroll)
+        self.vbar.sliderPressed.connect(self._mark_manual_scroll)
+        self.vbar.sliderMoved.connect(self._mark_manual_scroll)
         self.drag = None; self.snap_line = None; self.drop_hint = None; self.track_line = None
+        self.sel_marks = set(); self.marks_vis = None; self._manual_scroll_until = 0.0; self._cyc = None
+        self._fx_ripples = []   # [{"cid": str, "origin_t": float, "t0": float, "dur": float}]
+        self._fx_del = []       # [{"track": str, "start": float, "dur": float, "col": str, "name": str, "t0": float, "dur_anim": float}]
+        self._fx_timer = QTimer(self); self._fx_timer.setInterval(16); self._fx_timer.timeout.connect(self._fx_tick)
         self._bake_sig = None; self._bk = QTimer(self); self._bk.timeout.connect(self._bake_tick); self._bk.start(1000)      # Patch 43: proxy strip
         # Thumbnail workers complete asynchronously. Coalesce bursts of completion signals so
         # scrolling does not trigger one full timeline repaint per decoded thumbnail.
@@ -33,6 +44,17 @@ class Timeline(QWidget):
         try: self.app.thumbs.updated.connect(self._schedule_thumb_repaint)
         except Exception: pass
         self.setMouseTracking(True); self.setAcceptDrops(True); self.setMinimumHeight(1); self.setFocusPolicy(Qt.ClickFocus)
+    def _mark_manual_scroll(self, *_):
+        self._manual_scroll_until = time.monotonic() + 2.0
+    def mark_bar_visible(self):
+        if self.marks_vis is not None: return bool(self.marks_vis)
+        P = self.app.proj
+        return bool(P and getattr(P, "markers", ()))
+    def toggle_mark_bar(self):
+        self.marks_vis = not self.mark_bar_visible()
+        self.update_scroll(); self.update()
+    @property
+    def MARK_H(self): return 18 if self.mark_bar_visible() else 0
     def _schedule_thumb_repaint(self):
         """Batch thumbnail completion notifications into at most one repaint per short interval."""
         if not self._thumb_repaint_timer.isActive(): self._thumb_repaint_timer.start()
@@ -41,7 +63,7 @@ class Timeline(QWidget):
         y = self.RULER + 8 - self.yoff; out = []
         for tr in self.app.proj.tracks: h = self.track_h(tr); out.append((tr, y, h)); y += h + int(UI["tl_gap"])
         return out
-    def content_h(self): return self.RULER + 8 + sum(self.track_h(t) + int(UI["tl_gap"]) for t in self.app.proj.tracks) + 50
+    def content_h(self): return self.RULER + 8 + sum(self.track_h(t) + int(UI["tl_gap"]) for t in self.app.proj.tracks) + 50 + self.MARK_H
     def t2x(self, t): return self.HEAD + t * self.pps - self.xoff
     def x2t(self, x): return (x - self.HEAD + self.xoff) / self.pps
     def rec_end(self):
@@ -52,8 +74,9 @@ class Timeline(QWidget):
         if not self.app.proj: return
         vis = max(1, self.width() - self.HEAD); total = int((max(self.app.proj.duration(), 10, self.rec_end()) + 30) * self.pps)
         self.hbar.setRange(0, max(0, total - vis)); self.hbar.setPageStep(vis)
-        ch = self.content_h(); self.vbar.setRange(0, max(0, ch - self.height())); self.vbar.setPageStep(max(1, self.height()))
-        self.vbar.setVisible(ch > self.height())
+        vis_h = max(1, self.height() - self.MARK_H)
+        ch = self.content_h(); self.vbar.setRange(0, max(0, ch - vis_h)); self.vbar.setPageStep(vis_h)
+        self.vbar.setVisible(ch > vis_h)
     def resizeEvent(self, e): self.update_scroll()
     def set_zoom(self, pps, anchor=None):
         if anchor is None: anchor = (self.app.t, self.t2x(self.app.t))
@@ -72,6 +95,138 @@ class Timeline(QWidget):
         for k, lab, tip in keys: out.append((k, QRectF(x, y + h / 2 - 10, 20, 20), lab, tr[k])); x += 24
         return out
     # ---- painting ----
+    def clip_global_center(self, c):
+        if not c or not self.app.proj: return self.mapToGlobal(QPoint(self.width() // 2, self.height() // 2))
+        lane = next(((y, h) for tr, y, h in self.lanes() if tr["id"] == c["track"]), None)
+        x = max(self.HEAD, min(self.width(), self.t2x(c["start"] + c["dur"] * 0.5)))
+        y = (lane[0] + lane[1] * 0.5) if lane else self.height() * 0.5
+        return self.mapToGlobal(QPoint(int(x), int(y)))
+    def clip_global_rect(self, c):
+        """The visible part of a clip in screen coordinates, or None when it is scrolled out of view."""
+        if not c or not self.app.proj: return None
+        lane = next(((y, h) for tr, y, h in self.lanes() if tr["id"] == c["track"]), None)
+        if lane is None: return None
+        x = self.t2x(c["start"]); r = QRectF(x, lane[0] + 2, max(3.0, c["dur"] * self.pps), lane[1] - 4)
+        r = r.intersected(QRectF(self.HEAD, 0, self.width() - self.HEAD, self.height()))
+        if r.isEmpty(): return None
+        return QRectF(QPointF(self.mapToGlobal(r.topLeft().toPoint())), r.size())
+    def fx_group_ripple(self, clip_ids, origin_t):
+        """Queue the Group Edit wave: it plays once, after the values and the mouse have come to rest."""
+        if not UI.get("tl_fx_on", True) or not clip_ids: return
+        if not hasattr(self, "_gw_timer"):
+            self._gw_ids = {}; self._gw_timer = QTimer(self); self._gw_timer.setSingleShot(True)
+            self._gw_timer.setInterval(180); self._gw_timer.timeout.connect(self._group_wave_due)
+        self._gw_ids.update(dict.fromkeys(clip_ids)); self._gw_origin = origin_t
+        self._gw_pos = QCursor.pos(); self._gw_timer.start()
+    def _group_wave_due(self):
+        if QCursor.pos() != self._gw_pos:          # still moving: wait some more
+            self._gw_pos = QCursor.pos(); self._gw_timer.start(); return
+        ids = list(self._gw_ids); self._gw_ids = {}
+        self._play_group_wave(ids, self._gw_origin)
+    def _play_group_wave(self, clip_ids, origin_t):
+        if not UI.get("tl_fx_on", True) or not clip_ids: return
+        now = time.monotonic(); dur = max(0.9, float(UI.get("tl_fx_dur", 0.35)) * 3.0)      # long enough to see the light go round
+        seen = {r["cid"]: r for r in self._fx_ripples}
+        for cid in clip_ids:
+            if cid in seen:
+                seen[cid]["t0"] = now; seen[cid]["origin_t"] = origin_t; seen[cid]["dur"] = dur
+            else:
+                self._fx_ripples.append({"cid": cid, "origin_t": origin_t, "t0": now, "dur": dur})
+        if not self._fx_timer.isActive(): self._fx_timer.start()
+        self.update()
+    def fx_delete_split(self, clips):
+        if not UI.get("tl_fx_on", True) or not clips: return
+        now = time.monotonic(); dur = max(0.12, float(UI.get("tl_fx_dur", 0.35)))
+        for c in clips:
+            self._fx_del.append({
+                "cid": c["id"], "track": c["track"], "start": float(c["start"]), "dur": float(c["dur"]),
+                "col": CLIP_COLORS.get(c["kind"], "#1f4fbf"), "name": c.get("name", ""),
+                "t0": now, "dur_anim": dur, "reverse": False,
+            })
+        if not self._fx_timer.isActive(): self._fx_timer.start()
+        self.update()
+    def fx_undo_rise(self, clips):
+        if not UI.get("tl_fx_on", True) or not clips: return
+        now = time.monotonic(); dur = max(0.12, float(UI.get("tl_fx_dur", 0.35)))
+        for c in clips:
+            self._fx_del.append({
+                "cid": c["id"], "track": c["track"], "start": float(c["start"]), "dur": float(c["dur"]),
+                "col": CLIP_COLORS.get(c["kind"], "#1f4fbf"), "name": c.get("name", ""),
+                "t0": now, "dur_anim": dur, "reverse": True,
+            })
+        if not self._fx_timer.isActive(): self._fx_timer.start()
+        self.update()
+    def _fx_tick(self):
+        now = time.monotonic()
+        self._fx_ripples = [r for r in self._fx_ripples if (now - r["t0"]) < r["dur"]]
+        self._fx_del = [d for d in self._fx_del if (now - d["t0"]) < d["dur_anim"]]
+        if not self._fx_ripples and not self._fx_del:
+            self._fx_timer.stop()
+        self.update()
+    def _draw_fx_ripples(self, p, lane_of, W):
+        if not self._fx_ripples or not self.app.proj: return
+        now = time.monotonic(); col = QColor(UI.get("tl_fx_group_color", "#22d3ee")); style = UI.get("tl_fx_style", "glow")
+        by_id = {c["id"]: c for c in self.app.proj.clips}
+        rad_r = float(UI["tl_radius"])
+        for rp in self._fx_ripples:
+            c = by_id.get(rp["cid"])
+            if not c or c["track"] not in lane_of: continue
+            u = min(1.0, max(0.0, (now - rp["t0"]) / rp["dur"]))
+            y, h = lane_of[c["track"]]; x = self.t2x(c["start"]); w = max(3.0, c["dur"] * self.pps)
+            if x > W or x + w < self.HEAD: continue
+            r = QRectF(x, y + 2, w, h - 4)
+            path = QPainterPath(); path.addRoundedRect(r, rad_r, rad_r)
+            fade = min(1.0, (1.0 - u) * 3.0)
+            head = 1.0 - (1.0 - u) ** 2 * (1.0 - u * 0.2)       # fast start, soft landing
+            run = head * 1.35
+            p.save(); p.setBrush(Qt.NoBrush)
+            for width, a in ((8.0, 40), (3.0, 110)):               # the whole outline stays softly lit
+                cc = QColor(col); cc.setAlpha(int(a * fade)); p.setPen(QPen(cc, width)); p.drawPath(path)
+            for k in range(22):                                     # comet: bright head, fading tail
+                p0 = (run - k * 0.016) % 1.0; p1 = (p0 + 0.018) % 1.0
+                if run - k * 0.016 < 0: break
+                q0, q1 = path.pointAtPercent(p0), path.pointAtPercent(min(1.0, p0 + 0.018))
+                seg = QPainterPath(q0)
+                for j in range(1, 4): seg.lineTo(path.pointAtPercent(min(1.0, p0 + 0.006 * j)))
+                k_a = 1.0 - k / 22.0
+                cc = QColor(col); cc.setAlpha(int(110 * k_a * fade)); p.setPen(QPen(cc, 9.0, Qt.SolidLine, Qt.RoundCap)); p.drawPath(seg)
+                cc = QColor("#fffbe6" if k < 4 else col); cc.setAlpha(int(255 * k_a * fade)); p.setPen(QPen(cc, 3.0, Qt.SolidLine, Qt.RoundCap)); p.drawPath(seg)
+            p.restore()
+
+    def _draw_fx_deletes(self, p, lane_of, W):
+        if not self._fx_del: return
+        now = time.monotonic(); dcol = QColor(UI.get("tl_fx_del_color", "#ef4444"))
+        rad_r = float(UI["tl_radius"])
+        for d in self._fx_del:
+            if d["track"] not in lane_of: continue
+            raw_u = min(1.0, max(0.0, (now - d["t0"]) / d["dur_anim"]))
+            rev = bool(d.get("reverse"))
+            u = (1.0 - raw_u) if rev else raw_u
+            y, h = lane_of[d["track"]]; x = self.t2x(d["start"]); w = max(6.0, d["dur"] * self.pps)
+            if x > W or x + w < self.HEAD: continue
+            r = QRectF(x, y + 2, w, h - 4)
+            hw = r.width() * 0.5
+            drop = (u * u) * 34.0
+            fade = (0.35 + 0.65 * raw_u) if rev else max(0.0, 1.0 - u)
+            red_mix = min(1.0, u * 2.2)
+            base_c = QColor(d["col"]).darker(130)
+            fill_c = QColor(
+                int(base_c.red() + (dcol.red() - base_c.red()) * red_mix),
+                int(base_c.green() + (dcol.green() - base_c.green()) * red_mix),
+                int(base_c.blue() + (dcol.blue() - base_c.blue()) * red_mix),
+                int(220 * fade),
+            )
+            edge_c = QColor(dcol); edge_c.setAlpha(int(240 * fade))
+            for side in (-1, 1):
+                p.save()
+                rx = r.left() if side == -1 else r.left() + hw
+                half = QRectF(rx, r.top(), hw, r.height())
+                cx = half.center().x() + side * u * 8.0
+                cy = half.center().y() + drop
+                p.translate(cx, cy); p.rotate(side * u * 12.0)
+                loc = QRectF(-hw * 0.5, -r.height() * 0.5, hw, r.height())
+                p.setPen(QPen(edge_c, 1.5)); p.setBrush(fill_c); p.drawRoundedRect(loc, rad_r, rad_r)
+                p.restore()
     def _draw_rec_clip(self, p, lane_of, W):
         """The take that is being recorded: an audio clip that grows with its waveform drawn live."""
         r = getattr(self.app, "_rec", None); rec = getattr(self.app, "recorder", None)
@@ -100,6 +255,8 @@ class Timeline(QWidget):
         for tr, y, h in lanes: p.fillRect(QRectF(self.HEAD, y, W, h), QColor(UI["tl_lane_video"] if tr["kind"] == "video" else UI["tl_lane_audio"]))
         for c in self.app.proj.clips:
             if c["track"] in lane_of: self.draw_clip(p, c, *lane_of[c["track"]], W)
+        self._draw_fx_ripples(p, lane_of, W)
+        self._draw_fx_deletes(p, lane_of, W)
         self._draw_rec_clip(p, lane_of, W)
         if self.drop_hint and lanes:
             y = lanes[0][1] - 4 if self.drop_hint == "top" else lanes[-1][1] + lanes[-1][2] + 2
@@ -116,7 +273,13 @@ class Timeline(QWidget):
         d = self.drag
         if d and d.get("mode") == "marquee" and d.get("moved"):
             rr = QRectF(QPointF(d["x0"], d["y0"]), QPointF(d["x"], d["y"])).normalized()
-            p.setClipRect(QRectF(self.HEAD, self.RULER, W - self.HEAD, H - self.RULER)); mc = QColor(UI["marquee"]); fc = QColor(mc); fc.setAlpha(50)
+            p.setClipRect(QRectF(self.HEAD, self.RULER, W - self.HEAD, H - self.RULER - self.MARK_H))
+            mc = QColor(UI["key_marquee"] if d.get("keys") else UI["marquee"]); fc = QColor(mc); fc.setAlpha(50)
+            p.setPen(QPen(mc, 1)); p.setBrush(fc); p.drawRect(rr)
+        elif d and d.get("mode") == "mark_marquee" and d.get("moved") and self.mark_bar_visible():
+            rr = QRectF(QPointF(d["x0"], d["y0"]), QPointF(d["x"], d["y"])).normalized()
+            p.setClipRect(QRectF(self.HEAD, H - self.MARK_H, W - self.HEAD, self.MARK_H))
+            mc = QColor(UI["tl_mark_marquee"]); fc = QColor(mc); fc.setAlpha(60)
             p.setPen(QPen(mc, 1)); p.setBrush(fc); p.drawRect(rr)
     def draw_header(self, p, tr, y, h):
         r = QRectF(6, y + 2, self.HEAD - 12, h - 4); p.setPen(Qt.NoPen); p.setBrush(QColor(UI["tl_header_bg"])); p.drawRoundedRect(r, 6, 6)
@@ -157,13 +320,21 @@ class Timeline(QWidget):
             i += 1
         P = self.app.proj
         if P.beat_grid.get("show"): MKU.draw_beat_ticks(p, P.beat_grid, max(0.0, self.x2t(self.HEAD)), self.x2t(W), self.t2x, self.RULER, self.HEAD, W)      # Patch 44: beat lines
-        for mk in getattr(P, "markers", ()):          # Patch 42/44: marks (own colour, line down through the tracks)
-            mx = self.t2x(mk)
-            if mx >= self.HEAD - 6:
-                MKU.draw_mark_flag(p, mx, 0, self.RULER, MK.color_of(P, mk), P.marker_names.get("%.3f" % mk, ""), line_to=self.height() if mx >= self.HEAD else None, selected=bool(self.drag and self.drag.get("mode") == "markdrag" and abs(self.drag.get("cur", -9) - mk) < 1e-3))
+        if self.mark_bar_visible():
+            H = self.height(); mh = self.MARK_H; my = H - mh
+            p.fillRect(QRectF(self.HEAD, my, W - self.HEAD, mh), QColor(UI["tl_mark_bg"]))
+            p.fillRect(QRectF(0, my, self.HEAD, mh), QColor(UI["tl_header_bg"]))
+            p.setPen(QPen(QColor(UI["tl_mark"]), 1)); p.drawLine(QPointF(self.HEAD, my), QPointF(W, my))
+            p.setPen(QColor(UI["tl_mark"])); p.drawText(QRect(10, my, self.HEAD - 16, mh), Qt.AlignVCenter, "Marks")
+            for mk in getattr(P, "markers", ()):          # Patch 42/44: marks (own colour, line down through the tracks)
+                mx = self.t2x(mk)
+                if mx >= self.HEAD - 6:
+                    if mx >= self.HEAD: lc = QColor(MK.color_of(P, mk)); lc.setAlpha(110); p.setPen(QPen(lc, 1, Qt.DashLine)); p.drawLine(QPointF(mx, self.RULER), QPointF(mx, my))
+                    is_sel = (MK.key(mk) in self.sel_marks) or bool(self.drag and self.drag.get("mode") == "markdrag" and abs(self.drag.get("cur", -9) - mk) < 1e-3)
+                    MKU.draw_mark_flag(p, mx, my, H - 1, MK.color_of(P, mk), P.marker_names.get("%.3f" % mk, ""), line_to=None, selected=is_sel)
         p.fillRect(QRect(0, 0, self.HEAD, self.RULER), QColor(UI["tl_ruler_bg"]))
-        p.setPen(QColor("#5aa2ff")); p.drawText(QRect(10, 0, self.HEAD, self.RULER), Qt.AlignVCenter, fmt_time(self.app.t, self.app.proj.fps))
     def _draw_clip_core(self, p, c, y, h, W):
+        if any(d.get("reverse") and d.get("cid") == c["id"] for d in self._fx_del): return
         x = self.t2x(c["start"]); w = c["dur"] * self.pps
         if x > W or x + w < self.HEAD: return
         r = QRectF(x, y + 2, max(w, 3), h - 4); col = QColor(CLIP_COLORS.get(c["kind"], "#1f4fbf"))
@@ -185,6 +356,9 @@ class Timeline(QWidget):
             band = QRectF(r.left(), r.bottom() - 16, r.width(), 16) if k in ("video", "compound") else QRectF(r.left(), r.top() + 16, r.width(), r.height() - 16)
             p.fillRect(band, QColor(0, 0, 0, 90))
             self.draw_compound_wave(p, c, band, W) if k == "compound" else self.draw_wave(p, c, band, W)
+        if k == "fxbox":
+            from ..render.effects import FX
+            p.setPen(QColor("#ffe3f0")); p.drawText(r.adjusted(8, 14, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, "FX  " + ", ".join(str((FX.get(e.get("type")) or {}).get("title", e.get("type"))) for e in (c.get("effects") or ())))
         if k == "text":
             p.setPen(QColor("#e9ddff")); p.drawText(r.adjusted(8, 14, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, "T  " + c["text"].replace("\n", " "))
         p.fillRect(QRectF(r.left(), r.top(), r.width(), 15), QColor(0, 0, 0, 120))
@@ -193,6 +367,17 @@ class Timeline(QWidget):
                    fm.elidedText(f"{c['name']}  ·  {c['dur']:.2f}s", Qt.ElideRight, max(0, int(r.width() - 10))))
         p.restore()
         p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(UI["tl_select"]) if sel else col.lighter(130), 2 if sel else 1)); p.drawRoundedRect(r, UI["tl_radius"], UI["tl_radius"])
+        ca = getattr(self.app, "cursor_aura", None)
+        copied_lit = (c["id"] in getattr(self.app, "_copied_ids", ())) and bool(ca and ca.is_aura_active())
+        multi = getattr(self.app, "multi", ())
+        if not sel and len(multi) > 1 and c["id"] in multi:      # plain multi selection: a selection border, no glow
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(UI["tl_select"]), 2)); p.drawRoundedRect(r, UI["tl_radius"], UI["tl_radius"])
+        if copied_lit:
+            yc = QColor(UI.get("tl_fx_copy_color", "#facc15"))
+            p.save(); p.setBrush(Qt.NoBrush)
+            for gw, ga in ((7.0, 50), (4.0, 110), (2.0, 235)):
+                yc.setAlpha(ga); p.setPen(QPen(yc, gw)); p.drawRoundedRect(r, UI["tl_radius"], UI["tl_radius"])
+            p.restore()
         if sel:
             hw = float(UI["tl_handle_w"]); p.setPen(Qt.NoPen); p.setBrush(QColor(UI["tl_select"]))
             p.drawRoundedRect(QRectF(r.left() + 1, r.center().y() - 9, hw, 18), 2, 2); p.drawRoundedRect(QRectF(r.right() - hw - 1, r.center().y() - 9, hw, 18), 2, 2)
@@ -211,15 +396,47 @@ class Timeline(QWidget):
         if not times: return
         ks = float(UI["key_size"]); cy = r.center().y()
         picked = self.app.sel_keys if (sel and getattr(self.app, "sel_keys_clip", None) == c["id"]) else ()
-        base = QColor(UI["key_color_sel"] if sel else UI["key_color"]); pk = QColor(UI["key_picked"])
+        layers = time_layers(c); pk = QColor(UI["key_picked"]); only = getattr(self.app, "sel_layer", None)
         p.save()
+        if picked: self.draw_key_links(p, c, r, picked, only, layers, ks)          # under the diamonds
         for t in times:
             kx = r.left() + t * self.pps
             if kx < self.HEAD - ks or kx > W + ks: continue
-            on = t in picked; sz = ks * (1.25 if on else 1.0)
-            p.setPen(QPen(QColor(0, 0, 0, 215), 1.6)); p.setBrush(pk if on else base)
-            p.drawPolygon(QPolygonF([QPointF(kx, cy - sz), QPointF(kx + sz, cy), QPointF(kx, cy + sz), QPointF(kx - sz, cy)]))
+            ls = layers.get(t, []); off = stack_offsets(len(ls), r.height(), ks)
+            for i in range(len(ls) - 1, -1, -1):          # back to front
+                tid, col = ls[i]; on = t in picked and (only is None or only == tid); y = cy + off[i]; sz = ks * (1.2 if on else 1.0)
+                p.setPen(QPen(pk if on else QColor(0, 0, 0, 215), 2.4 if on else 1.4)); p.setBrush(QColor(col))
+                p.drawPolygon(QPolygonF([QPointF(kx, y - sz), QPointF(kx + sz, y), QPointF(kx, y + sz), QPointF(kx - sz, y)]))
         p.restore()
+    def draw_key_links(self, p, c, r, picked, only, layers, ks):
+        """Dashed lines from a picked keyframe to its neighbours on the same track. The line bends like the segment's curve."""
+        def pos(t, tid):          # centre of this track's diamond at time t (same stacking as draw_keys)
+            ls = layers.get(t, []); off = stack_offsets(len(ls), r.height(), ks)
+            i = next((i for i, (x, _) in enumerate(ls) if x == tid), 0)
+            return QPointF(r.left() + t * self.pps, r.center().y() + (off[i] if off else 0.0))
+        amp = r.height() * 0.6
+        p.setBrush(Qt.NoBrush)
+        for tid, _lab, keys, col in tracks(c):
+            if only is not None and tid != only: continue
+            keys = sorted(keys, key=lambda k: k["t"])
+            for a, b in zip(keys, keys[1:]):
+                ta, tb = round(float(a["t"]), 3), round(float(b["t"]), 3)
+                if ta not in picked and tb not in picked: continue
+                A, B = pos(ta, tid), pos(tb, tid); e = a.get("e", [0, 0, 1, 1]); path = QPainterPath(A)
+                for i in range(1, 33):
+                    u = i / 32; y = A.y() + (B.y() - A.y()) * u - (bezier_ease(e, u) - u) * amp
+                    path.lineTo(A.x() + (B.x() - A.x()) * u, max(r.top() + 1, min(r.bottom() - 1, y)))
+                p.setPen(QPen(QColor(0, 0, 0, 200), 3.6)); p.drawPath(path)          # dark edge: readable on thumbnails
+                p.setPen(QPen(QColor(col), 1.8, Qt.DashLine)); p.drawPath(path)
+    def layer_at(self, c, t, x, y):
+        """(track id, how many keys are stacked) for the diamond under the mouse."""
+        L = self.sel_lane(); ls = time_layers(c).get(t, [])
+        if not L or not ls: return None, 0
+        _c, ty, h = L; ks = float(UI["key_size"]); dx = abs(x - self.t2x(c["start"] + t))
+        ys = [ty + h / 2 + o for o in stack_offsets(len(ls), h - 4, ks)]
+        i = next((i for i, ky in enumerate(ys) if dx + abs(y - ky) <= ks + 1), None)          # front first
+        if i is None: i = min(range(len(ys)), key=lambda i: abs(y - ys[i]))
+        return ls[i][0], len(ls)
     # ---- keyframe / box selection helpers ----
     def sel_lane(self):
         c = self.app.sel_clip()
@@ -232,30 +449,47 @@ class Timeline(QWidget):
         for tr, y, h in self.lanes():
             if tr["id"] == c["track"]: return c, y, h
         return None
-    def key_hit(self, x, y):
+    def overlap_candidates(self, x, y):
+        """Ordered list of overlapping targets at (x, y): keyframes first, then clip trim handles."""
+        cands = []
         L = self.sel_lane()
-        if not L: return None
-        c, ty, h = L; ks = float(UI["key_size"]) + 2; cy = ty + h / 2
-        if abs(y - cy) > ks + 2: return None
-        cx0 = self.t2x(c["start"]); cx1 = cx0 + c["dur"] * self.pps; best = None
-        for t in self.key_times(c):
-            kx = cx0 + t * self.pps
-            if kx - cx0 < 9 or cx1 - kx < 9: continue      # keys on the clip edge: leave the edge to the trim handle
-            dd = abs(x - kx)
-            if dd <= ks and (best is None or dd < best[0]): best = (dd, t)
-        return (c, best[1]) if best else None
+        if L:
+            c, ty, h = L; ks = float(UI["key_size"]) + 2; cy = ty + h / 2
+            if abs(y - cy) <= h / 2:
+                cx0 = self.t2x(c["start"])
+                hits = []
+                for t in self.key_times(c):
+                    kx = cx0 + t * self.pps
+                    dd = abs(x - kx)
+                    if dd <= ks: hits.append((dd, -t, t))
+                hits.sort()
+                for _, _, t in hits: cands.append(("key", c, t))
+        hit = self.hit_clip(x, y)
+        if hit and hit[1] in ("trim_l", "trim_r"):
+            cands.append(("trim", hit[0], hit[1]))
+        return cands
+    def key_hit(self, x, y):
+        cands = self.overlap_candidates(x, y)
+        if not cands: return None
+        chosen = cands[0]
+        if self._cyc and math.hypot(x - self._cyc["x"], y - self._cyc["y"]) <= 6 and self._cyc["sig"] == [(k[0], k[1]["id"], k[2]) for k in cands]:
+            chosen = cands[self._cyc["idx"] % len(cands)]
+        return (chosen[1], chosen[2]) if chosen[0] == "key" else None
     def start_marquee(self, x, y, keys, add):
+        self.app.sel_layer = None
         app = self.app; base = set(); kbase = set()
         if add and not keys: base = set(getattr(app, "multi", set()) or ()) | ({app.sel} if app.sel else set())
         if add and keys: kbase = set(getattr(app, "sel_keys", set()))
         self.drag = {"mode": "marquee", "x0": x, "y0": y, "x": x, "y": y, "keys": keys, "base": base, "kbase": kbase, "moved": False}
-    def start_keymove(self, kh, x, mods):
+    def start_keymove(self, kh, x, mods, y):
         app = self.app; c, t = kh; tr = app.proj.track(c["track"])
         cur = set(getattr(app, "sel_keys", set())) if getattr(app, "sel_keys_clip", None) == c["id"] else set()
+        tid, n = self.layer_at(c, t, x, y)
+        app.sel_layer = tid if n > 1 and not mods & Qt.ShiftModifier else None          # a stack: only the clicked key
         if mods & Qt.ShiftModifier:
             cur.discard(t) if t in cur else cur.add(t)
-        elif t not in cur: cur = {t}
-        app.sel_keys = cur; app.sel_keys_clip = c["id"]; app.multi = set(); self.update()
+        elif t not in cur or app.sel_layer: cur = {t}
+        app.sel_keys = cur; app.sel_keys_clip = c["id"]; app.multi = set(); app.refresh_ui(); self.update()
         if (tr and tr["locked"]) or not cur: return
         # Moving a visible timeline key moves all property/effect keys at that time,
         # matching the existing clip-keyframe behavior.
@@ -265,7 +499,7 @@ class Timeline(QWidget):
             for track in (fx.get("keys") or {}).values():
                 orig.extend((kf, kf["t"]) for kf in track
                             if round(float(kf.get("t", 0)), 3) in cur)
-        self.drag = {"mode": "keymove", "clip": c, "t0": self.x2t(x), "orig": orig, "before": app.begin(), "moved": False}
+        self.drag = {"mode": "keymove", "clip": c, "t0": self.x2t(x), "orig": [o for o in orig if app.sel_layer is None or any(o[0] is k for k in layer_keys(c, app.sel_layer))], "before": app.begin(), "moved": False}
     def marquee_move(self, x, y):
         d = self.drag; app = self.app; d["x"], d["y"] = x, y
         if not d["moved"] and abs(x - d["x0"]) + abs(y - d["y0"]) > 4: d["moved"] = True
@@ -398,12 +632,13 @@ class Timeline(QWidget):
         parameters, the same ones its key lane shows) and the markers."""
         pts = list(getattr(self.app.proj, "markers", ()) or ()); c = self.app.sel_clip()
         if c: pts += [c["start"] + t for t in self.key_times(c)]
+        for k in self.app.proj.clips: pts += [k["start"], k["start"] + k["dur"]]      # clip head / tail
         return pts
-    def snap(self, t, pts):
+    def snap(self, t, pts, px=None):
         on = self.app.snap_on
         if QApplication.keyboardModifiers() & (Qt.ShiftModifier | Qt.ControlModifier): on = not on
         if not on: return t, None
-        thr = 8 / self.pps; best = None
+        thr = (px if px is not None else 8) / self.pps; best = None
         if getattr(self.app, "proj", None) is not None: pts = list(pts) + MK.beat_snap_points(self.app.proj, t, thr * 1.5)       # Patch 44: Lock to beat
         for s in pts:
             d = abs(s - t)
@@ -414,11 +649,19 @@ class Timeline(QWidget):
         pos = e.position(); x, y = pos.x(), pos.y(); app = self.app
         if e.button() == Qt.MiddleButton: self.drag = {"mode": "pan", "x": x, "y": y, "h": self.hbar.value(), "v": self.vbar.value()}; return
         if e.button() != Qt.LeftButton: return
-        if y < self.RULER and x >= self.HEAD:
-            hit = self.mark_hit(x)
+        if self.in_mark_zone(x, y):
+            mods = e.modifiers(); hit = self.mark_hit(x)
             if hit is not None:                                            # Patch 44: drag a mark along the ruler (it locks to the beat when that is on)
-                app.seek(hit); self.drag = {"mode": "markdrag", "cur": hit, "moved": False, "before": app.begin(), "x0": x}; return
-            self.drag = {"mode": "scrub"}; t, self.snap_line = self.snap(max(0.0, self.x2t(x)), self.key_snap_points()); app.seek(t); return
+                k = MK.key(hit)
+                if mods & (Qt.ControlModifier | Qt.ShiftModifier):
+                    self.sel_marks.discard(k) if k in self.sel_marks else self.sel_marks.add(k)
+                elif k not in self.sel_marks:
+                    self.sel_marks = {k}
+                app.seek(hit); self.drag = {"mode": "markdrag", "cur": hit, "moved": False, "before": app.begin(), "x0": x}; self.update(); return
+            base = set(self.sel_marks) if (mods & (Qt.ControlModifier | Qt.ShiftModifier)) else set()
+            self.drag = {"mode": "mark_marquee", "x0": x, "y0": y, "x": x, "y": y, "base": base, "moved": False}; return
+        if y < self.RULER and x >= self.HEAD:
+            self.drag = {"mode": "scrub"}; t, self.snap_line = self.snap(max(0.0, self.x2t(x)), self.key_snap_points(), int(UI["tl_snap_px"])); app.seek(t); return
         if x < self.HEAD:
             for tr, ty, h in self.lanes():
                 for k, rc, lab, act in self.chips(tr, ty, h):
@@ -430,14 +673,26 @@ class Timeline(QWidget):
         mods = e.modifiers(); lane = self.sel_lane(); add = bool(mods & (Qt.ControlModifier | Qt.ShiftModifier))
         in_lane = bool(lane and lane[1] <= y < lane[1] + lane[2])
         if (mods & Qt.AltModifier) and in_lane: self.start_marquee(x, y, True, add); return
-        kh = self.key_hit(x, y)
-        if kh: self.start_keymove(kh, x, mods); return
-        vhit = self.hit_vol(x, y)
+        cands = self.overlap_candidates(x, y); forced_trim = None; pending_cycle = False
+        if cands:
+            sig = [(k[0], k[1]["id"], k[2]) for k in cands]
+            same_spot = self._cyc and math.hypot(x - self._cyc["x"], y - self._cyc["y"]) <= 6 and self._cyc["sig"] == sig
+            if not same_spot: self._cyc = {"x": x, "y": y, "idx": 0, "sig": sig}
+            chosen = cands[self._cyc["idx"] % len(cands)]
+            pending_cycle = len(cands) > 1
+            if chosen[0] == "key":
+                self.start_keymove((chosen[1], chosen[2]), x, mods, y)
+                if self.drag and pending_cycle: self.drag["pending_cycle"] = True
+                return
+            forced_trim = (chosen[1], chosen[2])
+        else:
+            self._cyc = None
+        vhit = self.hit_vol(x, y) if not forced_trim else None
         if vhit:
             c, top, bot = vhit; app.select(c["id"])
             self.drag = {"mode": "vol", "clip": c, "top": top, "bot": bot, "before": app.begin()}
             return
-        hit = self.hit_clip(x, y)
+        hit = forced_trim or self.hit_clip(x, y)
         if hit:
             # Roll edit (drag the border of two touching clips: one grows, the other shrinks) only when NO clip was
             # selected before this press. When a clip is selected, dragging its edge changes that clip alone.
@@ -445,7 +700,8 @@ class Timeline(QWidget):
             c, edge = hit; app.select(c["id"]); tr = app.proj.track(c["track"])
             if tr and tr["locked"]: return
             self.drag = {"mode": edge or "move", "clip": c, "start": c["start"], "inp": c["inp"], "dur": c["dur"], "roll": nothing_selected,
-                         "keys": copy.deepcopy(c["props"]), "before": app.begin(), "off": self.x2t(x) - c["start"]}
+                         "keys": copy.deepcopy(c["props"]), "before": app.begin(), "off": self.x2t(x) - c["start"],
+                         "x0": x, "pending_cycle": pending_cycle}
             if edge == "trim_l":
                 nb = neighbor_before(app.proj.clips, c["track"], c["id"], c["start"])
                 self.drag["nbr"] = nb
@@ -458,6 +714,7 @@ class Timeline(QWidget):
                     self.drag["nbr_keys"] = copy.deepcopy(nb["props"])
         else:
             self.start_marquee(x, y, in_lane, add)
+    def in_mark_zone(self, x, y): return self.mark_bar_visible() and x >= self.HEAD and y >= self.height() - self.MARK_H      # marks sit in the mark bar at the bottom
     def mark_hit(self, x):
         """The time of the mark under x on the ruler (within 7 px), or None."""
         P = self.app.proj
@@ -466,11 +723,21 @@ class Timeline(QWidget):
     def _move_core(self, e):
         if not self.app.proj: return
         pos = e.position(); x, y = pos.x(), pos.y(); d = self.drag; app = self.app
-        if not d and y < self.RULER and x >= self.HEAD:
+        if not d and self.in_mark_zone(x, y):
             self.setCursor(Qt.SizeHorCursor if self.mark_hit(x) is not None else Qt.ArrowCursor); return
         if d and d["mode"] == "markdrag":
             if not d["moved"] and abs(x - d["x0"]) < 3: return
-            d["moved"] = True; d["cur"] = MK.move_mark(app.proj, d["cur"], max(0.0, self.x2t(x)), app.proj.fps); self.update(); return
+            d["moved"] = True; old_k = MK.key(d["cur"]); d["cur"] = MK.move_mark(app.proj, d["cur"], max(0.0, self.x2t(x)), app.proj.fps)
+            if old_k in self.sel_marks: self.sel_marks.discard(old_k); self.sel_marks.add(MK.key(d["cur"]))
+            self.update(); return
+        if d and d["mode"] == "mark_marquee":
+            d["x"], d["y"] = x, y
+            if not d["moved"] and abs(x - d["x0"]) + abs(y - d["y0"]) > 4: d["moved"] = True
+            if d["moved"]:
+                x0, x1 = min(d["x0"], x), max(d["x0"], x)
+                self.sel_marks = set(d["base"]) | {MK.key(mk) for mk in getattr(app.proj, "markers", ()) if x0 <= self.t2x(mk) <= x1}
+                self.update()
+            return
         if not d:
             hit = self.hit_clip(x, y) if x > self.HEAD and y > self.RULER else None
             kh = self.key_hit(x, y) if x > self.HEAD and y > self.RULER else None
@@ -480,7 +747,7 @@ class Timeline(QWidget):
             return
         m = d["mode"]
         if m == "pan": self.hbar.setValue(int(d["h"] - (x - d["x"]))); self.vbar.setValue(int(d["v"] - (y - d["y"]))); return
-        if m == "scrub": t, self.snap_line = self.snap(max(0.0, self.x2t(x)), self.key_snap_points()); app.seek(t); self.update(); return
+        if m == "scrub": t, self.snap_line = self.snap(max(0.0, self.x2t(x)), self.key_snap_points(), int(UI["tl_snap_px"])); app.seek(t); self.update(); return
         if m == "trackmove": self.trackmove(y); return
         if m == "marquee": self.marquee_move(x, y); return
         if m == "keymove": self.keymove(x); return
@@ -545,6 +812,18 @@ class Timeline(QWidget):
         if d and d["mode"] == "markdrag":
             if d["moved"]: app.commit(d["before"]); app.seek(d["cur"])
             self.update(); return
+        if d and d["mode"] == "mark_marquee":
+            if not d["moved"]: self.sel_marks = set(d["base"])
+            self.update(); return
+        if d and d["mode"] == "scrub" and app.playing:
+            app.audio.start(app.proj, app.t)
+        if d and d.get("pending_cycle"):
+            moved = bool(d.get("moved"))
+            if d.get("mode") in ("trim_l", "trim_r"):
+                c = d["clip"]
+                moved = abs(c["start"] - d["start"]) > 1e-6 or abs(c["dur"] - d["dur"]) > 1e-6
+            if not moved and self._cyc:
+                self._cyc["idx"] = (self._cyc["idx"] + 1) % max(1, len(self._cyc["sig"]))
         if d and d["mode"] == "vol":
             app.commit(d["before"]); app.on_changed()
         if d and d["mode"] == "keymove" and d["moved"]:
@@ -603,13 +882,21 @@ class Timeline(QWidget):
         dy, dx = e.angleDelta().y(), e.angleDelta().x()
         if e.modifiers() & Qt.ControlModifier:
             mx = e.position().x(); self.set_zoom(self.pps * (1.15 if dy > 0 else 1 / 1.15), (self.x2t(mx), mx))
-        elif e.modifiers() & Qt.ShiftModifier or dx: self.hbar.setValue(self.hbar.value() - (dy or dx))
-        elif self.vbar.isVisible(): self.vbar.setValue(self.vbar.value() - dy // 2)
-        else: self.hbar.setValue(self.hbar.value() - dy)
+        elif e.modifiers() & Qt.ShiftModifier or dx:
+            self._mark_manual_scroll(); self.hbar.setValue(self.hbar.value() - (dy or dx))
+        elif self.vbar.isVisible():
+            self._mark_manual_scroll(); self.vbar.setValue(self.vbar.value() - dy // 2)
+        else:
+            self._mark_manual_scroll(); self.hbar.setValue(self.hbar.value() - dy)
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls(): e.setDropAction(Qt.CopyAction); e.accept()
+        if e.mimeData().hasUrls() or e.mimeData().text().startswith("minicut-fxbox:"): e.setDropAction(Qt.CopyAction); e.accept()
     def dragMoveEvent(self, e): e.setDropAction(Qt.CopyAction); e.accept()
     def dropEvent(self, e):
+        md = e.mimeData().text()
+        if md.startswith("minicut-fxbox:") and not e.mimeData().hasUrls():          # an effect dragged from the gallery: becomes an effect box
+            pos = e.position(); t, _ = self.snap(max(0.0, self.x2t(pos.x())), self.snap_points(None))
+            over = next((tr["id"] for tr, ty, h in self.lanes() if ty <= pos.y() < ty + h), None)
+            self.app.add_fxbox(md.split(":", 1)[1], t, over); e.setDropAction(Qt.CopyAction); e.accept(); return
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]; pos = e.position()
         t, _ = self.snap(max(0.0, self.x2t(pos.x())), self.snap_points(None))
         over = next((tr["id"] for tr, ty, h in self.lanes() if ty <= pos.y() < ty + h), None)
@@ -617,7 +904,7 @@ class Timeline(QWidget):
     def _context_core(self, e):
         if not self.app.proj: return
         x, y = e.pos().x(), e.pos().y(); app = self.app; m = QMenu(self)
-        if y < self.RULER and x >= self.HEAD:                    # Patch 42/44: marks (same menu in Bone2D)
+        if (y < self.RULER or self.in_mark_zone(x, y)) and x >= self.HEAD:                    # Patch 42/44: marks (same menu in Bone2D)
             MKU.build_mark_menu(m, app.proj, self.x2t(x), self.pps, app.mark_hooks()); m.exec(e.globalPos()); return
         if x < self.HEAD:
             lane = next(((tr, ty, h) for tr, ty, h in self.lanes() if ty <= y < ty + h), None)
@@ -636,7 +923,14 @@ class Timeline(QWidget):
             m.addAction("Replace media…", app.replace_media)
             if hit[0].get("kind") in ("video", "compound"): m.addAction("Extract audio", app.extract_audio)
             m.addAction("Replace media…", app.replace_media) if False else None
-            m.addAction("Add / remove keyframe", app.key_all); m.addSeparator(); m.addAction("Delete", app.delete_sel)
+            m.addAction("Add / remove keyframe", app.key_all)
+            km = m.addMenu("Keyframes")
+            km.addAction("Copy keyframes", app.copy_sel_keys)
+            if getattr(app, "_key_copy", None): km.addAction("Paste keyframes at playhead", app.paste_sel_keys)
+            km.addAction("Duplicate keyframes", app.duplicate_sel_keys)
+            km.addAction("Reverse keyframes", app.reverse_sel_keys)
+            if getattr(app, "sel_keys", None): km.addAction("Delete selected keyframes", app.delete_sel_keys)
+            m.addSeparator(); m.addAction("Delete", app.delete_sel)
         m.exec(e.globalPos())
     def mousePressEvent(self, e):
         app = self.app
@@ -743,6 +1037,9 @@ class Timeline(QWidget):
         p.end()
     _dev = None; _hide_ph = False; _pc = None; _pc_sig = None
     def _draw_playhead(self, p, H):
+        if self.app.proj:
+            p.fillRect(QRect(0, 0, self.HEAD, self.RULER), QColor(UI["tl_ruler_bg"]))
+            p.setPen(QColor("#5aa2ff")); p.drawText(QRect(10, 0, self.HEAD, self.RULER), Qt.AlignVCenter, fmt_time(self.app.t, self.app.proj.fps))
         x = self.t2x(self.app.t)
         if x >= self.HEAD:
             p.setPen(QPen(QColor(UI["tl_playhead"]), float(UI["tl_playhead_w"]))); p.drawLine(QPointF(x, self.RULER - 4), QPointF(x, H))
@@ -750,8 +1047,14 @@ class Timeline(QWidget):
             p.drawPolygon(QPolygonF([QPointF(x - 6, 4), QPointF(x + 6, 4), QPointF(x + 6, 16), QPointF(x, 24), QPointF(x - 6, 16)]))
     def _static_sig(self):
         a = self.app; P = a.proj
-        return (self.width(), self.height(), round(self.pps, 5), self.xoff, a.sel, id(P), len(P.clips), len(P.tracks),
-                round(sum(c["start"] * 1.7 + c["dur"] * 1.3 + c["inp"] for c in P.clips), 4), len(getattr(a, "multi", ())), len(getattr(a.thumbs, "cache", ())),
+        return (self.width(), self.height(), round(self.pps, 5), self.xoff, self.yoff, a.sel, id(P), len(P.clips), len(P.tracks),
+                round(sum(c["start"] * 1.7 + c["dur"] * 1.3 + c["inp"] for c in P.clips), 4),
+                sum(len(self.key_times(c)) for c in P.clips),
+                len(getattr(a, "multi", ())), tuple(sorted(getattr(a, "multi", ()))), tuple(sorted(getattr(a, "_copied_ids", ()))), len(getattr(a.thumbs, "cache", ())),
+                tuple(sorted(getattr(a, "sel_keys", ()))), getattr(a, "sel_keys_clip", None), getattr(a, "sel_layer", None), str([tracks(c) for c in P.clips if c["id"] == getattr(a, "sel_keys_clip", None)]),
+                tuple(getattr(P, "markers", ())), tuple(sorted(self.sel_marks)), bool(P.beat_grid.get("show")), self.mark_bar_visible(),
+                UI["key_color_tf"], UI["key_color_audio"], UI["key_color_speed"], UI["key_picked"], UI["marquee"], UI["key_marquee"],
+                UI["tl_mark"], UI["tl_mark_bg"], UI["tl_mark_marquee"],
                 tuple(sorted(getattr(getattr(a, "renderer", None), "bake", None) and a.renderer.bake.status().items() or ())))
     def paintEvent(self, e):
         # Patch 38: while the preview plays, everything except the playhead is drawn once and then only copied.
@@ -779,15 +1082,21 @@ class Timeline(QWidget):
         p = QPainter(self._dev or self); p.setRenderHint(QPainter.Antialiasing)
         p.setClipRect(QRectF(self.HEAD, self.RULER, self.width() - self.HEAD, self.height() - self.RULER))
         lane = {tr["id"]: (ty, h) for tr, ty, h in self.lanes()}; multi = getattr(app, "multi", set())
+        ca = getattr(app, "cursor_aura", None); copied_ids = getattr(app, "_copied_ids", set()) if (ca and ca.is_aura_active()) else set()
+        yc = QColor(UI.get("tl_fx_copy_color", "#facc15"))
         for c in app.proj.clips:
             if c["track"] not in lane: continue
-            ty, h = lane[c["track"]]; r = QRectF(self.t2x(c["start"]), ty, c["dur"] * self.pps, h).adjusted(1, 1, -1, -1)
+            if any(d.get("reverse") and d.get("cid") == c["id"] for d in self._fx_del): continue
+            ty, h = lane[c["track"]]; r = QRectF(self.t2x(c["start"]), ty + 2, max(3.0, c["dur"] * self.pps), h - 4)
             if c.get("group"): p.fillRect(QRectF(r.left() + 3, r.bottom() - 4, max(0, r.width() - 6), 3), QColor("#f5a524"))
-            if c["id"] in multi and len(multi) > 1:
-                p.setPen(QPen(QColor("#ffffff"), 2)); p.setBrush(Qt.NoBrush); p.drawRoundedRect(r, 6, 6)
+            if c["id"] in copied_ids:
+                p.setBrush(Qt.NoBrush)
+                for gw, ga in ((7.0, 50), (4.0, 110), (2.0, 235)):
+                    yc.setAlpha(ga); p.setPen(QPen(yc, gw)); p.drawRoundedRect(r, float(UI["tl_radius"]), float(UI["tl_radius"]))
         p.end()
     def draw_clip(self, p, c, y, h, W):
         if c.get("kind") != "compound": return self._draw_clip_core(p, c, y, h, W)
+        if any(d.get("reverse") and d.get("cid") == c["id"] for d in self._fx_del): return
         r = QRectF(self.t2x(c["start"]), y, max(2, c["dur"] * self.pps), h)
         if r.right() < self.HEAD or r.left() > W: return
         path = QPainterPath(); path.addRoundedRect(r.adjusted(.5, .5, -.5, -.5), 6, 6); p.fillPath(path, QColor("#1d4a52"))
@@ -804,11 +1113,13 @@ class Timeline(QWidget):
         p.restore()
         p.setPen(QColor("#e8fbff")); f = QFont("Segoe UI"); f.setPixelSize(11); f.setBold(True); p.setFont(f)
         p.drawText(r.adjusted(8, 2, -4, 0), Qt.AlignLeft | Qt.AlignTop, c.get("name", "Compound clip"))
-        if self.app.sel == c["id"]: p.setPen(QPen(QColor("#ffffff"), 2)); p.setBrush(Qt.NoBrush); p.drawPath(path)
+        sel = self.app.sel == c["id"]
+        if sel: p.setPen(QPen(QColor("#ffffff"), 2)); p.setBrush(Qt.NoBrush); p.drawPath(path)
+        self.draw_keys(p, c, r, sel, W)
     def contextMenuEvent(self, e):
         if not self.app.proj: return
         x, y = e.pos().x(), e.pos().y()
-        if x < self.HEAD: return self._context_core(e)
+        if x < self.HEAD or y < self.RULER or self.in_mark_zone(x, y): return self._context_core(e)
         hit = self.hit_clip(x, y)
         if not hit:
             # empty part of a track: offer to close the gaps there (this track, or every track)
@@ -821,32 +1132,7 @@ class Timeline(QWidget):
         app = self.app; c = hit[0]
         if c["id"] not in getattr(app, "multi", set()): app.multi = _group_ids(app, c)
         app.sel = c["id"]; app.refresh_ui(); self.update()
-        m = QMenu(self)
-        def add(text, fn, sc=None, icon=None, enabled=True):
-            a = m.addAction(text)
-            if icon: a.setIcon(app_icon(icon))
-            if sc: a.setShortcut(QKeySequence(sc)); a.setShortcutVisibleInContextMenu(True)
-            a.setEnabled(bool(enabled and fn))
-            if fn: a.triggered.connect(fn)
-        A = lambda n: getattr(app, n, None)
-        multi = len(app.multi) > 1
-        add("Copy", A("copy_clip"), "Ctrl+C", "duplicate")
-        add("Cut", (lambda: (app.copy_clip(), app.delete_sel())) if A("copy_clip") else None, "Ctrl+X", "cut")
-        add("Delete", app.delete_sel, "Del", "delete"); m.addSeparator()
-        add("Split", app.split, "Ctrl+B", "split")
-        add("Delete left of playhead", app.trim_left, "Q", "trim_left")
-        add("Delete right of playhead", app.trim_right, "W", "trim_right")
-        add("Duplicate", app.duplicate, "Ctrl+D"); m.addSeparator()
-        add("Create compound clip", app.make_compound, "Alt+G", "compound", multi)
-        add("Uncompound clip", app.uncompound, "Alt+Shift+G", None, c.get("kind") == "compound")
-        add("Group", app.group_sel, "Ctrl+G", "group", multi)
-        add("Ungroup", app.ungroup_sel, "Ctrl+Shift+G", None, bool(c.get("group"))); m.addSeparator()
-        add("Extract audio", A("extract_audio"), None, "extract", c["kind"] in ("video", "compound"))
-        add("Replace media…", A("replace_media"), None, "replace", c["kind"] in ("video", "image", "gif", "audio"))
-        add("Add / remove keyframe", A("key_all"), None, "keyframe"); m.addSeparator()
-        add("Remove gaps in this track", lambda: app.close_gaps([c["track"]]))
-        add("Remove gaps in all tracks", app.close_gaps_all)
-        m.exec(e.globalPos())
+        open_wheel(self, e.globalPos(), c)
 
 
 class TimelinePanel(QFrame):
@@ -875,10 +1161,10 @@ class TimelinePanel(QFrame):
         add("Text", "text", "Add a text clip at the playhead", app.add_text); self.rec_btn = add("Record", "mic", "Record your voice: click to start, click again to stop", app.toggle_record)
         add("Keyframe", "keyframe", "Add a keyframe at the playhead", app.key_all, prio=2)
         add("", "chevron_left", "Previous marker (Alt+Left)", lambda: app.goto_marker(-1)); add("Marker", "flag", "Add or remove a marker at the playhead (M)", app.add_marker, prio=2); add("", "chevron_right", "Next marker (Alt+Right)", lambda: app.goto_marker(1))
-        add("Auto mark", "auto_fix_high", "Mark the beats or hits of the sound automatically, coloured by the sound", A("auto_mark"), prio=2); self.beat_btn = add("Beat lock", "link", "Lock to beat: new and moved marks snap to the beat", A("toggle_beat_lock"), checkable=True, prio=2); sep()
-        add("Group", "group", "Make the selected clips move together (Ctrl+G)", A("group_sel"), prio=1); add("Compound", "compound", "Fold the selected clips into one clip (Alt+G)", A("make_compound"), prio=1); sep()
-        add("Extract", "extract", "Take the sound out of a video as its own clip", A("extract_audio"), prio=1); add("Replace", "replace", "Swap the media of this clip, keep the edits", A("replace_media"), prio=2); sep()
-        self.track_btn = add("Track", "plus", "Add a video or an audio track", self._track_menu, prio=1)
+        self.mark_bar_btn = add("", "chevron_down", "Show or hide the mark bar", lambda: (app.timeline.toggle_mark_bar(), self.mark_bar_btn.setChecked(app.timeline.mark_bar_visible())), checkable=True, prio=2)
+        sep()
+        add("Tools", "browse", "Tool wheel: group, compound, sound, subtitle, marks and more", lambda: open_wheel(app.timeline, QCursor.pos(), app.sel_clip()), prio=2)
+        self.track_btn = add("Track", "track_add", "Add a video or an audio track", self._track_menu, prio=1)
         bar.addStretch(); head.addWidget(self.tools); head.addStretch(1); self.tool_btns = self.tools.findChildren(Btn)
         # Enable toolbar mode: labels hidden unless hovered or active
         for b in self.tool_btns:

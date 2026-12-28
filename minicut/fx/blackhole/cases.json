@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"size": 70, "strength": 90, "spin": -60, "glow": 90, "cx": 40, "cy": 55},
+    {"strength": 0, "glow": 0}
+  ]
+}

@@ -553,7 +553,16 @@ GL_FX = {"tint": b_tint, "bw": b_bw, "invert": b_invert, "adjust": b_adjust, "hu
          "glow": b_glow, "soft_glow": b_soft_glow, "dark_glow": b_dark_glow, "grain": b_grain, "noise": b_noise, "find_edges": b_find_edges}
 
 
+def _b_text_noop(p, c, w, h, opaque):
+    return Built([])
+
+
 def load_fx():
     """The effects that live in their own folders (minicut/fx/<id>/) are added to GL_FX here, once. The engine calls this before it looks."""
     from ..fx.loader import load_all
     load_all(GL_FX)
+    from . import textfx as _textfx
+    for _t in ("text_spacing", "text_slant", "text_curve"):
+        GL_FX.setdefault(_t, _b_text_noop)
+    for _t in _textfx.SPECS:
+        GL_FX.setdefault(_t, _b_text_noop)

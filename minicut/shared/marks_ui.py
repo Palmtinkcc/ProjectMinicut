@@ -13,8 +13,8 @@ def draw_mark_flag(p, x, top, bottom, color, name="", line_to=None, selected=Fal
     if line_to is not None and line_to > bottom:
         lc = QColor(col); lc.setAlpha(110); p.setPen(QPen(lc, 1, Qt.DashLine)); p.drawLine(QPointF(x, bottom), QPointF(x, line_to))
     p.setPen(QPen(QColor("#ffffff"), 1.4) if selected else Qt.NoPen); p.setBrush(col); pg = QPainterPath()
-    pg.moveTo(x - 5, bottom - 12); pg.lineTo(x + 5, bottom - 12); pg.lineTo(x + 5, bottom - 5); pg.lineTo(x, bottom); pg.lineTo(x - 5, bottom - 5); pg.closeSubpath(); p.drawPath(pg)
-    if name: p.setPen(col); p.drawText(QPointF(x + 8, bottom - 5), name)
+    pg.moveTo(x, bottom - 13); pg.lineTo(x + 5, bottom - 8); pg.lineTo(x + 5, bottom - 1); pg.lineTo(x - 5, bottom - 1); pg.lineTo(x - 5, bottom - 8); pg.closeSubpath(); p.drawPath(pg)
+    if name: p.setPen(col); p.drawText(QPointF(x + 8, bottom - 4), name)
 
 
 def draw_beat_ticks(p, grid, t0, t1, t2x, bottom, x_min, x_max, color="#5b6b94"):
@@ -50,10 +50,16 @@ def build_mark_menu(menu, m, t_click, px_per_sec, hooks):
             def setc(_=False, hx=hx, near=near): hooks["checkpoint"](); MK.set_color(m, near, hx); hooks["changed"]()
             act.triggered.connect(setc)
         menu.addAction("Rename this mark...", lambda: hooks["rename"](near)); menu.addAction("Delete this mark", lambda: (hooks["checkpoint"](), MK.remove_mark(m, near), hooks["changed"]()))
+    if hooks.get("sel_marks"):
+        menu.addAction(f"Delete selected marks ({len(hooks['sel_marks'])})", hooks["delete_sel_marks"])
     if m.markers:
         menu.addSeparator()
         if hooks.get("key_all"): menu.addAction("Keyframe at every mark", hooks["key_all"])
         menu.addAction("Delete all marks", lambda: (hooks["checkpoint"](), MK.clear_marks(m), hooks["changed"]()))
+    if hooks.get("toggle_mark_bar"):
+        menu.addSeparator()
+        act_mb = menu.addAction("Show mark bar", hooks["toggle_mark_bar"])
+        act_mb.setCheckable(True); act_mb.setChecked(bool(hooks.get("mark_bar_visible", lambda: False)()))
 
 
 # ───────────────────────── the Auto mark dialog ─────────────────────────

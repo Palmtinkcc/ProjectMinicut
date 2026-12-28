@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"bits": "4", "pixel": 4, "dither": 70},
+    {"bits": "16", "pixel": 2, "dither": 0},
+    {"bits": "8", "pixel": 1, "dither": 40}
+  ]
+}

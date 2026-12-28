@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"color": "#33ddff", "glow": 20, "dim": 90},
+    {"color": "#ffee00", "glow": 5, "dim": 0}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"cols": 4, "rows": 3, "gap": 12, "mirror": true},
+    {"cols": 2, "rows": 2, "gap": 0, "mirror": false}
+  ]
+}

@@ -97,7 +97,13 @@ class ExportWorker(QThread):
             fmt, out, fps, ow, oh, crf = o["fmt"], o["path"], int(o["fps"]), int(o["w"]), int(o["h"]), int(o["crf"])
             os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
             tmpd = tempfile.mkdtemp(prefix="minicut_"); wav = os.path.join(tmpd, "audio.wav"); errlog = os.path.join(tmpd, "ffmpeg.log")
-            if not self._write_audio(proj, dur, wav): return False, "Export cancelled"
+            _aud = {"ok": None}; _at = None
+            if fmt not in ("mp3", "wav"):      # Speed: the sound is mixed while the picture is already being built
+                def _audio_job():
+                    try: _aud["ok"] = self._write_audio(proj, dur, wav)
+                    except Exception as ex: _aud["ok"] = False; _aud["err"] = ex
+                _at = threading.Thread(target=_audio_job, daemon=True, name="export-audio"); _at.start()
+            elif not self._write_audio(proj, dur, wav): return False, "Export cancelled"
             if fmt in ("mp3", "wav"):
                 cmd = [FFMPEG, "-y", "-i", wav]
                 if fmt == "mp3": cmd += ["-b:a", "192k"]
@@ -112,10 +118,22 @@ class ExportWorker(QThread):
                 cmd = [FFMPEG, "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{ow}x{oh}", "-r", str(fps), "-i", "-", "-vf", "fps=15,scale=480:-1:flags=lanczos", out]
             else:
                 cmd = [FFMPEG, "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{ow}x{oh}", "-r", str(fps), "-i", "-"]
-                has_audio = os.path.getsize(wav) > 44
-                if has_audio: cmd += ["-i", wav]
                 vcodec, hwenc, _note = codec_plan(fmt); _xp = CFG.get("export_preset", "fast")       # Settings > Export > Preset
                 if vcodec is None: raise RuntimeError(_note)
+                total_f = max(1, int(dur * fps))
+                running = len([j for j in EXPORTS.jobs if j.state == "running"])
+                nw = XP.worker_count(_export_threads(CFG.get("render_threads", 0)), running, bool(hwenc), total_f)
+                nw = _RAM.export_workers(nw, ow, oh, vcodec, X264_PRESET.get(_xp, "veryfast"), bool(hwenc))        # Patch 46: only as many pieces as fit under the RAM limit
+                if running > 1 and _RAM.limit_mb(): nw = max(1, nw // running)
+                _par = fmt in XP.SEG_EXT and nw >= 2
+                if _par: has_audio = None      # decided after the sound is ready (the pieces are joined with it at the end)
+                else:
+                    _at.join(); has_audio = False
+                    if self.cancel or not _aud["ok"]:
+                        if _aud.get("err"): raise _aud["err"]
+                        return False, "Export cancelled"
+                    has_audio = os.path.getsize(wav) > 44
+                if has_audio: cmd += ["-i", wav]
                 self._detail(_note); _v0 = len(cmd)
                 cmd += ["-c:v", vcodec]
                 if fmt == "mov": cmd += ["-profile:v", "3"]
@@ -128,13 +146,8 @@ class ExportWorker(QThread):
                 if has_audio: cmd += aargs + ["-shortest"]
                 cmd += tail
                 cmd += [out]
-                total_f = max(1, int(dur * fps))
-                running = len([j for j in EXPORTS.jobs if j.state == "running"])
-                nw = XP.worker_count(_render_threads(CFG.get("render_threads", 0)), running, bool(hwenc), total_f)
-                nw = _RAM.export_workers(nw, ow, oh, vcodec, X264_PRESET.get(_xp, "veryfast"), bool(hwenc))        # Patch 46: only as many pieces as fit under the RAM limit
-                if running > 1 and _RAM.limit_mb(): nw = max(1, nw // running)
-                if fmt in XP.SEG_EXT and nw >= 2:      # Patch 38: several pieces of the timeline are rendered at the same time
-                    return self._run_parallel(proj, wav, has_audio, vargs, aargs if has_audio else [], tail, hwenc, total_f, fps, ow, oh, nw, tmpd, out, fmt)
+                if _par:      # Patch 38: several pieces of the timeline are rendered at the same time
+                    return self._run_parallel(proj, wav, _at, _aud, vargs, aargs, tail, hwenc, total_f, fps, ow, oh, nw, tmpd, out, fmt)
             if fmt != "png":
                 ef = open(errlog, "wb")      # the encoder's messages go to a file: a full pipe can never block it
                 proc = self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=ef, creationflags=NOWIN)
@@ -201,6 +214,12 @@ class ExportWorker(QThread):
                 import shutil; shutil.rmtree(tmpd, ignore_errors=True)
 
 
+def _export_threads(setting):
+    """Speed: automatic = nearly every core renders a piece (the preview limit of 8 does not apply to an export)."""
+    n = int(setting or 0)
+    return n if n > 0 else max(1, min(16, (os.cpu_count() or 4) - 1))
+
+
 def _enter_export_thread():
     """Patch 46: this thread renders export frames: GPU composing on, Bone2D pictures are not cached, small caches."""
     try:
@@ -223,7 +242,7 @@ def _leave_export_thread():
     except Exception: pass
 
 
-def _export_parallel(self, proj, wav, has_audio, vargs, aargs, tail, hwenc, total, fps, ow, oh, nw, tmpd, out, fmt):
+def _export_parallel(self, proj, wav, at, aud, vargs, aargs, tail, hwenc, total, fps, ow, oh, nw, tmpd, out, fmt):
     """Render the timeline in pieces on `nw` threads (render/export_par.py), then join the pieces and add the sound. (Patch 38)"""
     ext = XP.SEG_EXT[fmt]; t0 = time.monotonic(); last = [0.0]
     def reg(proc, add):
@@ -250,6 +269,12 @@ def _export_parallel(self, proj, wav, has_audio, vargs, aargs, tail, hwenc, tota
     paths = XP.render_pieces(make, lambda p, r, t: r.render(p, t, 1.0, fast=False), (lambda f: f) if same else (lambda f: letterbox(f, ow, oh)), total, fps, ow, oh,
                              vargs, ext, tmpd, nw, FFMPEG, lambda: self.cancel, frames, lambda f, i: self._thumb(f, i, total), reg, enc_thr, ended)
     if paths is None or self.cancel: self._discard(fmt, out, []); return False, "Export cancelled"
+    self._detail("sound"); at.join()
+    if self.cancel or not aud["ok"]:
+        self._discard(fmt, out, [])
+        if aud.get("err"): raise aud["err"]
+        return False, "Export cancelled"
+    has_audio = os.path.getsize(wav) > 44; aargs = aargs if has_audio else []
     self._detail("joining"); lst = os.path.join(tmpd, "pieces.txt"); XP.write_list(lst, paths)
     log = os.path.join(tmpd, "join.log")
     with open(log, "wb") as ef: self._proc = subprocess.Popen(XP.join_cmd(FFMPEG, lst, wav if has_audio else None, aargs, tail, out), stdout=subprocess.DEVNULL, stderr=ef, creationflags=NOWIN)
@@ -316,7 +341,7 @@ class ExportDialog(AnimatedDialog):
     """Choose the settings and press the export button: the export runs in the background (see the progress ring), so the
     editor stays usable and another export can be started right away."""
     def __init__(self, app):
-        super().__init__(app, "Export video", 500); self.app = app
+        super().__init__(app, "Export video", 980); self.app = app
         form = QFormLayout(); self.fmt = QComboBox()
         for k, (label, ext) in FORMATS.items(): self.fmt.addItem(label, k)
         self.fmt.currentIndexChanged.connect(self.update_ext)
@@ -326,15 +351,56 @@ class ExportDialog(AnimatedDialog):
         self.size = QComboBox()
         for label, w, h in SIZE_PRESETS: self.size.addItem(label, (w, h))
         idx = next((i for i, (_, w, h) in enumerate(SIZE_PRESETS) if (w, h) == (app.proj.w, app.proj.h)), 0); self.size.setCurrentIndex(idx)
-        self.crf = QSpinBox(); self.crf.setRange(12, 35); self.crf.setValue(export_crf(app.settings["export_space"])); self.crf.setToolTip("Lower = better quality, bigger file")
-        for ic, lab, w in (("video", "Format", self.fmt), ("folder_open", "Folder", self.path), ("text", "Name", self.filename),
-                           ("aspect_ratio", "Size", self.size), ("speed", "FPS", self.fps), ("tune", "Quality", self.crf)):
-            l = QWidget(); ll = QHBoxLayout(l); ll.setContentsMargins(0, 0, 0, 0); ll.setSpacing(6); ll.addWidget(icon_label(ic, "#9aa4b8", 16)); t = QLabel(lab); t.setObjectName("Dim"); ll.addWidget(t); ll.addStretch()
-            form.addRow(l, w)
-        self.body.addLayout(form)
+        self.crf = QSlider(Qt.Horizontal); self.crf.setRange(12, 35); self.crf.setInvertedAppearance(True); self.crf.setInvertedControls(True)   # right = lower CRF = better
+        self.crf.setValue(export_crf(app.settings["export_space"])); self.crf.setToolTip("Right = better quality, bigger file")
+        self.encode = QLabel(); self.encode.setFixedHeight(30)
+        self.encode.setStyleSheet("border:1px solid #303036; border-radius:14px; padding:0 10px; color:#9aa4b8;")
+        self.fmt.currentIndexChanged.connect(self.show_encode); self.show_encode()
+        def field(ic, lab, w):
+            box = QWidget(); v = QVBoxLayout(box); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(4)
+            h = QHBoxLayout(); h.setSpacing(6); h.addWidget(icon_label(ic, "#9aa4b8", 16)); t = QLabel(lab); t.setObjectName("Dim"); h.addWidget(t); h.addStretch()
+            v.addLayout(h); v.addWidget(w); return box
+        ends = QWidget(); q = QHBoxLayout(ends); q.setContentsMargins(0, 0, 0, 0); q.setSpacing(8)
+        bad = QLabel("Bad"); bad.setObjectName("Dim"); best = QLabel("Best"); best.setObjectName("Dim")
+        q.addWidget(bad); q.addWidget(self.crf, 1); q.addWidget(best)
+        form.addRow(field("rename", "Name", self.filename))
+        for pair in ((("video", "Format", self.fmt), ("gpu", "Encode", self.encode)), (("aspect_ratio", "Size", self.size), ("fps", "FPS", self.fps))):
+            line = QHBoxLayout(); line.setSpacing(10)
+            for item in pair: line.addWidget(field(*item), 1)
+            form.addRow(line)
+        form.addRow(field("quality", "Quality", ends))
+        form.addRow(field("folder_open", "Folder", self.path))
+        cols = QHBoxLayout(); cols.setSpacing(18)
+        self.view = QLabel("Loading preview..."); self.view.setAlignment(Qt.AlignCenter); self.view.setFixedSize(440, 280)
+        self.view.setStyleSheet("background:#05080f; border:1px solid #22345c; border-radius:10px; color:#9aa4b8;")
+        cols.addWidget(self.view, 0, Qt.AlignTop); cols.addLayout(form, 1)
+        self.body.addLayout(cols); self._frame = None
+        self.size.currentIndexChanged.connect(self.show_preview); self.fmt.currentIndexChanged.connect(self.show_preview)
+        QTimer.singleShot(300, self.load_preview)
         row = QHBoxLayout(); row.addStretch()
         cancel = tool("", "Close", self.reject, icon="close", isize=18); self.go = QPushButton("Export"); self.go.setIcon(app_icon("export", "#ffffff")); self.go.setObjectName("Accent"); self.go.clicked.connect(self.start_export)
         row.addWidget(cancel); row.addWidget(self.go); self.body.addLayout(row)
+    def load_preview(self):
+        """The frame at the playhead, drawn once by a renderer of its own (the editor's one is left alone)."""
+        try:
+            proj = self.app.proj; t = max(0.0, min(self.app.t, proj.duration() - 1.0 / proj.fps))
+            r = Renderer(MediaPool(export=True)); r.export_mode = True
+            self._frame = np.ascontiguousarray(r.render(proj, t, 1.0, fast=False)).copy()
+        except Exception as ex:
+            print("export preview error:", ex); self.view.setText("Preview not available"); return
+        self.show_preview()
+    def show_preview(self, *_):
+        if self.fmt.currentData() in ("mp3", "wav"): self.view.setText("Audio only"); return
+        if self._frame is None: self.view.setText("Loading preview..."); return
+        w, h = self.size.currentData(); fr = self._frame
+        if (w, h) != (self.app.proj.w, self.app.proj.h): fr = letterbox(fr, w, h)
+        pm = QPixmap.fromImage(frame_to_qimage(fr))
+        self.view.setPixmap(pm.scaled(438, 278, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    def show_encode(self, *_):
+        """Read only: the encoder this format will use (the GPU / CPU choice is in Settings)."""
+        k = self.fmt.currentData(); name = codec_plan(k)[0]
+        codec = {"h264": "H.264", "hevc": "H.265", "h265": "H.265", "av1": "AV1", "vp9": "VP9", "prores": "ProRes"}.get(CODEC_OF_FORMAT.get(k))
+        self.encode.setText("%s (%s)" % (codec, name) if codec and name else {"gif": "GIF", "png": "PNG", "mp3": "MP3", "wav": "PCM"}.get(k, "Not available"))
     def update_ext(self):
         k = self.fmt.currentData(); ext = FORMATS[k][1]
         base = os.path.splitext(self.filename.text())[0] or safe_name(self.app.proj.name)

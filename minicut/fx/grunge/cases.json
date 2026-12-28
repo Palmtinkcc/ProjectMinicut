@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 75, "scale": 15, "contrast": 50, "scratches": 10, "mode": "multiply", "seed": 4},
+    {"amount": 0}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"speed": 3.5, "width": 60, "grid": 16, "color": "#ff33aa"},
+    {"width": 10, "grid": 6}
+  ]
+}

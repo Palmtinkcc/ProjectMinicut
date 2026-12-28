@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"size": 12, "angle": 30, "dot": 120, "color_dots": true, "invert": true},
+    {"size": 8, "angle": -45, "ink": "#1a2b6d", "paper": "#ffffff"}
+  ]
+}

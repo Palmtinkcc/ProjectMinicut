@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"dir": "vertical", "progress": 30, "soft": 8, "color": "#101820"},
+    {"dir": "horizontal", "progress": 35, "soft": 10, "cut": true},
+    {"progress": 0}
+  ]
+}

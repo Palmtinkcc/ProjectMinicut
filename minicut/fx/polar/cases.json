@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"dir": "from_polar", "cx": 45, "cy": 55},
+    {"dir": "to_polar", "cx": 30, "cy": 40}
+  ]
+}

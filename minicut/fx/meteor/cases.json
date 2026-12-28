@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 12, "size": 6, "length": 150, "angle": 140, "mode": "screen", "opacity": 85, "seed": 4},
+    {"opacity": 0}
+  ]
+}

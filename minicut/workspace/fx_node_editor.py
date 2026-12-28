@@ -15,28 +15,44 @@ from ..shared.theme import *
 from ..shared.core import *
 from ..shared.widgets import *
 from ..shared.ui import *
-from ..render.fxpack.custom import (FX_NODE_TYPES, save_effect, load_all as reload_custom_fx, _mcfx_path, exposed_key, collect_param_specs)
+from ..render.fxpack.custom import (FX_NODE_TYPES, save_effect, load_all as reload_custom_fx, _mcfx_path, exposed_key, collect_param_specs, exposed_of, AUTO_INPUT_TYPES)
+from ..render.fxpack.shader_nodes import SHADER_CAT_COLORS
 from .fx_graph_model import FxDoc, node_rows, search_nodes, can_expose, param_spec, CAT_ORDER, normalize
+from .fx_controls import MiniDial, Box3D
+from .fx_gradient_bar import GradientBar
+from .fx_area import AreaControl
+from .fx_tiles import DragHandle
+from . import fx_card_preview
 from .fx_preview_engine import FxPreview, SAMPLE_NAMES, load_picture, LOOP_SECONDS
-import json, math, os, re, hashlib, time
+import json, math, os, re, hashlib, time, traceback
 
 FX_HELP = ("Drag a block from the list (or double-click it, or press Tab on the canvas and type its name).\n"
            "Drag from a round socket to another socket to connect. Pick up a wire by dragging from the socket it ends in.\n"
-           "Number and colour parameters have a socket too: wire a value block into it and the parameter follows it.\n"
+           "Polymorphic sockets: Float, Vec2, Vec3, Color, and Image auto-cast when connected.\n"
            "The key button beside a parameter offers it as a slider of the effect (inspector, keyframes).\n\n"
            "Mouse: drag empty space = box select  -  middle button = pan  -  wheel = zoom  -  right click = menu.\n"
            "Keys: Del delete  -  Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D copy / paste / cut / duplicate  -  M mute  -  "
            "Ctrl+Z / Ctrl+Y undo / redo  -  F fit  -  Ctrl+S save  -  Space play / pause the preview.")
 
-# The block colours of this editor (another set than the video node editor, so the two are easy to tell apart).
-FX_CATS = {"Image": "#2dd4bf", "Source": "#a3e635", "Color": "#fbbf24", "Blur": "#38bdf8",
-           "Distort": "#fb7185", "Composite": "#a78bfa", "Utility": "#94a3b8", "Parameter": "#f0abfc"}
-SOCK_COLORS = {"image": "#e8efff", "float": "#ffd86b", "color": "#ff9fd0"}
-NODE_INK = QColor("#1f2430")
-NODE_QSS = ("QLabel{background:transparent;color:#1f2430;} "
-            "QLineEdit{background:rgba(255,255,255,170);color:#1f2430;border:1px solid rgba(0,0,0,40);border-radius:5px;padding:0 4px;} "
-            "QToolButton{background:transparent;border:none;border-radius:5px;padding:0px;} "
-            "QToolButton:hover{background:rgba(0,0,0,30);} QToolButton:checked{background:rgba(47,123,255,70);}")
+# Rete.js category & socket palettes
+FX_CATS = dict(SHADER_CAT_COLORS)
+FX_CATS.update({"Image": "#2dd4bf", "Source": "#a3e635", "Color": "#fbbf24", "Blur": "#38bdf8",
+                "Distort": "#fb7185", "Composite": "#a78bfa", "Utility": "#94a3b8", "Parameter": "#f0abfc"})
+SOCK_COLORS = {"image": "#e8efff", "color": "#ff9fd0", "vec4": "#ff9fd0", "vec3": "#8b5cf6", "vec2": "#38bdf8", "float": "#ffd86b"}
+
+
+def _sh_qss():
+    txt = UI.get("sh_nd_text", "#eef2f8")
+    cbg = UI.get("sh_nd_control_bg", "#181c24")
+    brd = UI.get("sh_nd_border", "#454e60")
+    acc = UI.get("sh_nd_selected", "#ffd92c")
+    return (
+        f"QLabel{{background:transparent;color:{txt};font-size:11px;}} "
+        f"QLineEdit,QDoubleSpinBox,QSpinBox,QComboBox{{background:{cbg};color:{txt};border:1px solid {brd};border-radius:5px;padding:0 5px;}} "
+        f"QComboBox QAbstractItemView{{background:{cbg};color:{txt};selection-background-color:{acc};selection-color:#111;}} "
+        f"QToolButton{{background:transparent;border:none;border-radius:5px;padding:0px;}} "
+        f"QToolButton:hover{{background:rgba(255,255,255,24);}} QToolButton:checked{{background:rgba(47,123,255,90);}}"
+    )
 
 
 def pastel(hex_color, mix=0.58):
@@ -66,10 +82,15 @@ class FxSocket(QGraphicsEllipseItem):
         super().__init__(-self.R, -self.R, 2 * self.R, 2 * self.R, node)
         self.node, self.idx, self.is_out, self.kind = node, idx, is_out, kind
         self._base = QColor(SOCK_COLORS.get(kind, "#e8efff"))
-        self.setBrush(self._base); self.setPen(QPen(QColor(UI["ui_panel"]), 2)); self.setZValue(3)
+        self.setBrush(self._base); self.setPen(QPen(QColor(UI.get("sh_nd_socket_border", "#ffffff")), 1.8)); self.setZValue(3)
         self.setCursor(Qt.CrossCursor); self.setAcceptHoverEvents(True)
-    def hoverEnterEvent(self, e): self.setBrush(QColor(UI["ui_accent"]))
-    def hoverLeaveEvent(self, e): self.setBrush(self._base)
+        self.setToolTip(f"{kind}")
+    def refresh_theme(self):
+        self.setPen(QPen(QColor(UI.get("sh_nd_socket_border", "#ffffff")), 1.8))
+    def hoverEnterEvent(self, e):
+        self.setScale(1.25); self.setBrush(QColor(UI.get("sh_nd_selected", "#ffd92c")))
+    def hoverLeaveEvent(self, e):
+        self.setScale(1.0); self.setBrush(self._base)
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton: self.scene().begin_link(self); e.accept()
         else: e.ignore()
@@ -92,7 +113,8 @@ class FxLinkItem(QGraphicsPathItem):
     def paint(self, p, opt, w=None):
         sel = self.isSelected()
         p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(UI["ui_accent"] if sel else UI["nd_wire"]), 3 if sel else 2.2)); p.setBrush(Qt.NoBrush); p.drawPath(self.path())
+        col = QColor(UI.get("sh_nd_selected", "#ffd92c") if sel else UI.get("sh_nd_wire", "#90b4ff"))
+        p.setPen(QPen(col, 3.0 if sel else 2.2, Qt.SolidLine, Qt.RoundCap)); p.setBrush(Qt.NoBrush); p.drawPath(self.path())
 
 
 # ── block (node) ──────────────────────────────────────────────────────────────
@@ -117,15 +139,18 @@ class FxNode(QGraphicsItem):
         key, kind = ps[0], ps[2]
         lo = ps[4] if len(ps) > 4 and isinstance(ps[4], (int, float)) else -1e6
         hi = ps[5] if len(ps) > 5 and isinstance(ps[5], (int, float)) else 1e6
+        if key == "stops":
+            w = GradientBar(cur, lambda btn, col, done: open_color_popup(btn, col, done, done, at_cursor=True))
+            w.changed.connect(self._edit(key, str)); return w
         if kind in ("float", "int"):
             try: cur = float(cur)
             except (TypeError, ValueError): cur = float(ps[3])
-            w = NumberField(cur, lo, hi, _dec_for(lo, hi, kind), "", "", scrub=_scrub_for(lo, hi, kind)); w.setLight(); w.setFixedSize(84, 20)
+            w = NumberField(cur, lo, hi, _dec_for(lo, hi, kind), "", "", scrub=_scrub_for(lo, hi, kind)); w.setFixedSize(84, 20)
             w.changed.connect(self._edit(key, (lambda v: int(round(v))) if kind == "int" else float)); return w
         if kind == "bool":
-            w = Toggle("", bool(cur)); w.setLight(); w.toggled.connect(self._edit(key, bool)); return w
+            w = Toggle("", bool(cur)); w.toggled.connect(self._edit(key, bool)); return w
         if kind == "choice":
-            w = ComboBox(); w.setLight(); w.setFixedHeight(20); w.setMinimumWidth(110)
+            w = ComboBox(); w.setFixedHeight(20); w.setMinimumWidth(110)
             for val, lab in (ps[4] or []): w.addItem(lab, val)
             ix = w.findData(cur)
             if ix < 0: w.addItem("(%s)" % cur, cur); ix = w.count() - 1
@@ -147,7 +172,7 @@ class FxNode(QGraphicsItem):
 
     def _build(self):
         typ = self.d["type"]; p = self.d.get("p") or {}; ex = self.d.get("ex") or {}
-        box = QWidget(); box.setAttribute(Qt.WA_TranslucentBackground); box.setStyleSheet(NODE_QSS)
+        box = QWidget(); box.setAttribute(Qt.WA_TranslucentBackground); box.setStyleSheet(_sh_qss())
         lay = QVBoxLayout(box); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
         for n, r in enumerate(self.rows):
             row = QWidget(); row.setFixedSize(self.W, self.ROW); h = QHBoxLayout(row); h.setContentsMargins(12, 2, 12, 2); h.setSpacing(6)
@@ -165,6 +190,7 @@ class FxNode(QGraphicsItem):
                             b.setIcon(svg_icon("keyframe", "#7b8394", UI["ui_accent2"])); b.setIconSize(QSize(14, 14))
                             b.setToolTip("Offer this parameter as a slider of the effect (inspector, keyframes)")
                             b.setChecked(r["param"] in ex)
+                            if typ in AUTO_INPUT_TYPES: b.setChecked(True); b.setEnabled(False); b.setToolTip("Input blocks are always settings of the effect")
                             b.toggled.connect(lambda on, key=r["param"]: self.sc.toggle_expose(self.nid, key, on)); h.addWidget(b); ws.append(b)
                     self.row_widgets[r["param"]] = ws
             lay.addWidget(row)
@@ -173,9 +199,35 @@ class FxNode(QGraphicsItem):
                 s = FxSocket(self, r["out"], True, r["kind"]); s.setPos(self.W, y); self.out_socks[r["out"]] = s
             if r["in"] is not None:
                 s = FxSocket(self, r["in"], False, r["kind"]); s.setPos(0, y); self.in_socks[r["in"]] = s
-        total = len(self.rows) * self.ROW; box.setFixedSize(self.W, max(total, 1)); self.box = box
+        total = len(self.rows) * self.ROW
+        if typ in ("sh_angle2d", "sh_angle3d"):
+            lay.addWidget(self._angle_control(typ, p), 0, Qt.AlignHCenter); total += 84
+        if typ == "sh_area":
+            def image():
+                a = self.sc.win.engine.base
+                return None if a is None else QImage(a.tobytes(), a.shape[1], a.shape[0], a.shape[1] * 4, QImage.Format_ARGB32).copy()
+            lay.addWidget(AreaControl(p, image, lambda k, v: self.sc.edit_param(self.nid, k, v), lambda k: self.row_widgets[k][0], self.W))
+            total += AreaControl.HEIGHT
+        box.setFixedSize(self.W, max(total, 1)); self.box = box
         self.proxy = QGraphicsProxyWidget(self); self.proxy.setWidget(box); self.proxy.setPos(0, self.HEAD)
         self.H = self.HEAD + total + 8
+
+    def _angle_control(self, typ, p):
+        """The program's own round controls: the dial (2D) and the draggable cube (3D)."""
+        def field(key): return self.row_widgets[key][0]
+        def put(key, v): field(key).setValue(v); self.sc.edit_param(self.nid, key, float(v))
+        if typ == "sh_angle2d":
+            w = MiniDial(float(p.get("angle", 0.0)), -180.0, 180.0, 76, 0.0)
+            w.changed.connect(lambda v: put("angle", ((v + 180.0) % 360.0) - 180.0))
+            field("angle").changed.connect(w.setValue)
+        else:
+            w = Box3D(float(p.get("rx", 0.0)), float(p.get("ry", 0.0)), float(p.get("rz", 0.0)), 76, (0.0, 0.0))
+            w.changed.connect(lambda a, b: (put("rx", a), put("ry", b)))
+            field("rx").changed.connect(lambda v: w.setAngles(rx=v))
+            field("ry").changed.connect(lambda v: w.setAngles(ry=v))
+            field("rz").changed.connect(w.setRoll)
+        holder = QWidget(); holder.setFixedSize(self.W, 84); h = QHBoxLayout(holder); h.setContentsMargins(0, 4, 0, 4); h.addWidget(w, 0, Qt.AlignCenter)
+        return holder
 
     def refresh_inputs(self, linked):
         """A parameter that another block drives shows no field (like the inputs of the main node editor)."""
@@ -183,16 +235,33 @@ class FxNode(QGraphicsItem):
             if r["param"] and r["in"] is not None:
                 for w in self.row_widgets.get(r["param"], []): w.setVisible(r["in"] not in linked)
 
+    def refresh_theme(self):
+        if hasattr(self, "box"): self.box.setStyleSheet(_sh_qss())
+        for s in list(self.in_socks.values()) + list(self.out_socks.values()): s.refresh_theme()
+        self.update()
+
     def paint(self, p, opt, w=None):
         p.setRenderHint(QPainter.Antialiasing); r = QRectF(0, 0, self.W, self.H); muted = bool(self.d.get("mute"))
-        body = QPainterPath(); body.addRoundedRect(r, 10, 10)
-        base = cat_color(self.spec.get("cat")); col = pastel(base, 0.58); bodyc = pastel(base, 0.80)
-        if muted: col.setAlpha(110); bodyc.setAlpha(110)
-        p.fillPath(body, bodyc); p.setPen(QPen(pastel(base, 0.2), 1.2)); p.setBrush(Qt.NoBrush); p.drawPath(body)
-        p.save(); p.setClipPath(body); p.fillRect(QRectF(0, 0, self.W, self.HEAD), col); p.restore()
-        p.setPen(NODE_INK); f = QFont(p.font()); f.setBold(True); f.setPointSize(max(8, f.pointSize())); p.setFont(f)
-        p.drawText(QRectF(12, 0, self.W - 24, self.HEAD), Qt.AlignVCenter | Qt.AlignLeft, self.spec["title"] + ("  (muted)" if muted else ""))
-        if self.isSelected(): p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(UI["ui_accent"]), 2)); p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 10, 10)
+        rad = float(UI.get("sh_nd_radius", 10))
+        body = QPainterPath(); body.addRoundedRect(r, rad, rad)
+        cat_c = QColor(cat_color(self.spec.get("cat")))
+        body_c = QColor(UI.get("sh_nd_body", "#252a34"))
+        head_c = QColor(UI.get("sh_nd_header", "#313846"))
+        brd_c = QColor(UI.get("sh_nd_border", "#454e60"))
+        txt_c = QColor(UI.get("sh_nd_text", "#eef2f8"))
+        if muted:
+            body_c.setAlpha(130); head_c.setAlpha(130)
+        p.fillPath(body, body_c)
+        p.save(); p.setClipPath(body)
+        p.fillRect(QRectF(0, 0, self.W, self.HEAD), head_c)
+        p.fillRect(QRectF(0, 0, self.W, 3), cat_c)
+        p.restore()
+        p.setPen(QPen(brd_c, 1.2)); p.setBrush(Qt.NoBrush); p.drawPath(body)
+        p.setPen(txt_c); f = QFont(p.font()); f.setBold(True); f.setPointSize(max(8, f.pointSize())); p.setFont(f)
+        p.drawText(QRectF(12, 2, self.W - 24, self.HEAD - 2), Qt.AlignVCenter | Qt.AlignLeft, self.spec["title"] + ("  (muted)" if muted else ""))
+        if self.isSelected():
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(UI.get("sh_nd_selected", "#ffd92c")), 2.2))
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), rad, rad)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:
@@ -297,7 +366,7 @@ class FxView(QGraphicsView):
         if s > 1.2: self.resetTransform(); self.scale(1.2, 1.2); self.centerOn(rect.center())
 
     def drawBackground(self, p, rect):
-        p.fillRect(rect, QColor(UI["nd_canvas"])); g = 24; col = QColor(UI["nd_grid"]); p.setPen(QPen(col, 1.5))
+        p.fillRect(rect, QColor(UI.get("sh_nd_canvas", "#1b1f27"))); g = 24; col = QColor(UI.get("sh_nd_grid", "#333a47")); p.setPen(QPen(col, 1.5))
         x0 = int(math.floor(rect.left() / g)) * g; y0 = int(math.floor(rect.top() / g)) * g
         pts = [QPointF(x, y) for x in range(x0, int(rect.right()) + g, g) for y in range(y0, int(rect.bottom()) + g, g)]
         p.drawPoints(QPolygonF(pts))
@@ -378,30 +447,152 @@ class FxView(QGraphicsView):
 
 
 # ── block list ────────────────────────────────────────────────────────────────
+_CAT_SHORT = {
+    "Input & Context": "Input",
+    "Math & Logic": "Math",
+    "UV & Coordinates": "UV",
+    "Generators & SDF": "Generators",
+    "Color & Tone": "Color",
+    "Spatial Filters": "Filters",
+    "Compositing": "Composite",
+    "Temporal & Multi-pass": "Temporal",
+    "Output & Utility": "Output",
+    "Image": "Image",
+    "Source": "Source",
+    "Blur": "Blur",
+    "Distort": "Distort",
+    "Utility": "Utility",
+    "Parameter": "Param",
+}
+
+
 class FxPaletteDelegate(QStyledItemDelegate):
-    """Each block of the list is a pastel rounded tile in its category colour."""
+    """Scratch-style section headers + Rete-styled block items."""
     def paint(self, p, opt, idx):
-        p.save(); p.setRenderHint(QPainter.Antialiasing); r = QRectF(opt.rect).adjusted(2, 2, -2, -2); col = QColor(idx.data(Qt.UserRole + 5) or "#888888")
-        if opt.state & QStyle.State_MouseOver: col = col.lighter(108)
-        p.setPen(QPen(NODE_INK, 2) if (opt.state & QStyle.State_Selected) else Qt.NoPen); p.setBrush(col); p.drawRoundedRect(r, 8, 8)
-        f = QFont(p.font()); f.setBold(True); p.setFont(f); p.setPen(NODE_INK); p.drawText(r.adjusted(12, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, idx.data(Qt.DisplayRole)); p.restore()
+        p.save(); p.setRenderHint(QPainter.Antialiasing)
+        if idx.data(Qt.UserRole + 6):
+            r = QRectF(opt.rect).adjusted(4, 6, -4, -2)
+            cat_c = QColor(idx.data(Qt.UserRole + 5) or "#888888")
+            p.setPen(Qt.NoPen); p.setBrush(cat_c); p.drawEllipse(QPointF(r.left() + 7, r.center().y()), 4.5, 4.5)
+            f = QFont(p.font()); f.setBold(True); f.setPixelSize(11); p.setFont(f)
+            p.setPen(QColor(UI.get("sh_nd_text", "#eef2f8")))
+            p.drawText(r.adjusted(18, 0, -4, 0), Qt.AlignVCenter | Qt.AlignLeft, idx.data(Qt.DisplayRole))
+            p.restore(); return
+        r = QRectF(opt.rect).adjusted(4, 2, -4, -2)
+        cat_c = QColor(idx.data(Qt.UserRole + 5) or "#888888")
+        bg = QColor(UI.get("sh_nd_body", "#252a34"))
+        if opt.state & QStyle.State_MouseOver: bg = bg.lighter(118)
+        brd = QColor(UI.get("sh_nd_selected", "#ffd92c") if (opt.state & QStyle.State_Selected) else UI.get("sh_nd_border", "#454e60"))
+        p.setPen(QPen(brd, 1.8 if (opt.state & QStyle.State_Selected) else 1.0)); p.setBrush(bg); p.drawRoundedRect(r, 8, 8)
+        p.setPen(Qt.NoPen); p.setBrush(cat_c); p.drawRoundedRect(QRectF(r.left() + 4, r.top() + 5, 4, r.height() - 10), 2, 2)
+        f = QFont(p.font()); f.setBold(True); p.setFont(f); p.setPen(QColor(UI.get("sh_nd_text", "#eef2f8")))
+        p.drawText(r.adjusted(14, 0, -6, 0), Qt.AlignVCenter | Qt.AlignLeft, idx.data(Qt.DisplayRole)); p.restore()
+
+
+class _CatBtn(QWidget):
+    clicked = Signal(str)
+    def __init__(self, cat, color):
+        super().__init__()
+        self.cat = cat; self.color = QColor(color); self.active = False; self._hov = False
+        self.setFixedHeight(46); self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(cat)
+    def set_active(self, on):
+        if self.active != bool(on): self.active = bool(on); self.update()
+    def enterEvent(self, e): self._hov = True; self.update()
+    def leaveEvent(self, e): self._hov = False; self.update()
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton: self.clicked.emit(self.cat)
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(3, 2, -3, -2)
+        if self.active:
+            p.setPen(Qt.NoPen); p.setBrush(QColor(255, 255, 255, 26)); p.drawRoundedRect(r, 8, 8)
+        elif self._hov:
+            p.setPen(Qt.NoPen); p.setBrush(QColor(255, 255, 255, 14)); p.drawRoundedRect(r, 8, 8)
+        cx = r.center().x(); cy = r.top() + 15
+        p.setPen(QPen(QColor("#ffffff"), 1.6) if self.active else Qt.NoPen)
+        p.setBrush(self.color); p.drawEllipse(QPointF(cx, cy), 8.5, 8.5)
+        f = QFont(p.font()); f.setPixelSize(10); f.setBold(self.active); p.setFont(f)
+        p.setPen(QColor(UI.get("sh_nd_text", "#eef2f8")) if (self.active or self._hov) else QColor("#9aa5b8"))
+        p.drawText(QRectF(r.left() + 1, cy + 10, r.width() - 2, 16), Qt.AlignHCenter | Qt.AlignTop, _CAT_SHORT.get(self.cat, self.cat[:9]))
+
+
+class FxCatRail(QScrollArea):
+    """Scratch-style left category rail with colored circles."""
+    picked = Signal(str)
+    def __init__(self):
+        super().__init__()
+        self.setFixedWidth(68); self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFrameShape(QFrame.NoFrame); self.setStyleSheet("QScrollArea{background:transparent;}")
+        self._box = QWidget(); self._box.setStyleSheet("background:transparent;")
+        self._lay = QVBoxLayout(self._box); self._lay.setContentsMargins(0, 2, 0, 2); self._lay.setSpacing(2)
+        self._lay.addStretch(); self.setWidget(self._box)
+        self._btns = {}
+    def set_categories(self, cats):
+        for b in self._btns.values(): b.deleteLater()
+        self._btns.clear()
+        while self._lay.count() > 1:
+            it = self._lay.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        for c in cats:
+            b = _CatBtn(c, cat_color(c))
+            b.clicked.connect(self.picked.emit)
+            self._lay.insertWidget(self._lay.count() - 1, b)
+            self._btns[c] = b
+        if cats: self.set_active(cats[0])
+    def set_active(self, cat):
+        for c, b in self._btns.items(): b.set_active(c == cat)
 
 
 class FxPalette(QListWidget):
+    active_cat = Signal(str)
     def __init__(self):
-        super().__init__(); self.setMinimumWidth(180); self.setDragEnabled(True); self.setSpacing(3); self.setFocusPolicy(Qt.NoFocus)
-        self.setItemDelegate(FxPaletteDelegate(self)); self.setMouseTracking(True); self.fill("")
+        super().__init__(); self.setMinimumWidth(160); self.setDragEnabled(True); self.setSpacing(2); self.setFocusPolicy(Qt.NoFocus)
+        self.setItemDelegate(FxPaletteDelegate(self)); self.setMouseTracking(True)
+        self._cat_headers = {}; self._cats_order = []
+        self.verticalScrollBar().valueChanged.connect(self._on_scroll)
+        self.fill("")
     def fill(self, query):
-        self.clear()
-        for typ in search_nodes(query, 200):
-            sp = FX_NODE_TYPES[typ]; it = QListWidgetItem(sp["title"]); it.setData(Qt.UserRole, typ); it.setToolTip(sp.get("cat", ""))
-            it.setData(Qt.UserRole + 5, pastel(cat_color(sp.get("cat")), 0.58).name()); it.setSizeHint(QSize(0, 34)); self.addItem(it)
+        self.clear(); self._cat_headers.clear(); self._cats_order = []
+        types = search_nodes(query, 200)
+        by_cat = {}
+        for typ in types:
+            c = FX_NODE_TYPES[typ].get("cat", "Utility")
+            by_cat.setdefault(c, []).append(typ)
+        ordered_cats = [c for c in CAT_ORDER if c in by_cat] + [c for c in by_cat if c not in CAT_ORDER]
+        for cat in ordered_cats:
+            self._cats_order.append(cat)
+            hdr = QListWidgetItem(cat)
+            hdr.setData(Qt.UserRole, None); hdr.setData(Qt.UserRole + 6, True)
+            hdr.setData(Qt.UserRole + 5, cat_color(cat))
+            hdr.setFlags(Qt.ItemIsEnabled)
+            hdr.setSizeHint(QSize(0, 30))
+            self.addItem(hdr); self._cat_headers[cat] = hdr
+            for typ in by_cat[cat]:
+                sp = FX_NODE_TYPES[typ]; it = QListWidgetItem(sp["title"]); it.setData(Qt.UserRole, typ); it.setToolTip(cat)
+                it.setData(Qt.UserRole + 5, cat_color(cat)); it.setSizeHint(QSize(0, 34)); self.addItem(it)
+        if self._cats_order: self.active_cat.emit(self._cats_order[0])
+    def scroll_to_cat(self, cat):
+        hdr = self._cat_headers.get(cat)
+        if hdr is not None:
+            self.scrollToItem(hdr, QAbstractItemView.PositionAtTop)
+            self.active_cat.emit(cat)
+    def _on_scroll(self):
+        top_y = 4
+        best = None
+        for cat in self._cats_order:
+            hdr = self._cat_headers.get(cat)
+            if hdr is None: continue
+            if self.visualItemRect(hdr).top() <= top_y + 12: best = cat
+        if best: self.active_cat.emit(best)
     def startDrag(self, actions):
         it = self.currentItem(); t = it.data(Qt.UserRole) if it else None
         if not t: return
         md = QMimeData(); md.setText("minicut-fxnode:" + t); dr = QDrag(self); dr.setMimeData(md)
-        sp = FX_NODE_TYPES[t]; pm = QPixmap(150, 30); pm.fill(Qt.transparent); q = QPainter(pm); q.setRenderHint(QPainter.Antialiasing)
-        q.setBrush(pastel(cat_color(sp.get("cat")), 0.58)); q.setPen(Qt.NoPen); q.drawRoundedRect(0, 0, 150, 30, 8, 8); q.setPen(NODE_INK); q.drawText(QRect(10, 0, 135, 30), Qt.AlignVCenter, sp["title"]); q.end()
+        sp = FX_NODE_TYPES[t]; pm = QPixmap(160, 30); pm.fill(Qt.transparent); q = QPainter(pm); q.setRenderHint(QPainter.Antialiasing)
+        q.setBrush(QColor(UI.get("sh_nd_body", "#252a34"))); q.setPen(QPen(QColor(cat_color(sp.get("cat"))), 1.5)); q.drawRoundedRect(0, 0, 160, 30, 8, 8)
+        q.setPen(QColor(UI.get("sh_nd_text", "#eef2f8"))); q.drawText(QRect(10, 0, 140, 30), Qt.AlignVCenter, sp["title"]); q.end()
         dr.setPixmap(pm); dr.setHotSpot(QPoint(20, 15)); dr.exec(Qt.CopyAction)
 
 
@@ -447,7 +638,14 @@ class FxPreviewWidget(QWidget):
         super().__init__(); self.img = None; self.zoom = None; self.pan = QPointF(0, 0); self._drag = None; self.note = ""
         self.setMinimumSize(200, 120); self.setCursor(Qt.OpenHandCursor)
         pm = QPixmap(16, 16); pm.fill(QColor("#3a3a40")); q = QPainter(pm); q.fillRect(0, 0, 8, 8, QColor("#4a4a52")); q.fillRect(8, 8, 8, 8, QColor("#4a4a52")); q.end(); self._chess = pm
-    def set_img(self, img): self.img = img; self.update()
+    def set_img(self, img): self.img = img; self._fit_height(); self.update()
+    def _fit_height(self):
+        """As tall as the picture at this width (at most 60% of the panel, for tall pictures)."""
+        if self.img is None or self.img.isNull() or self.parentWidget() is None: return
+        h = round(self.width() * self.img.height() / max(1, self.img.width()))
+        h = max(120, min(h, int(self.parentWidget().height() * 0.6)))
+        if self.minimumHeight() != h or self.maximumHeight() != h: self.setFixedHeight(h)
+    def resizeEvent(self, e): super().resizeEvent(e); self._fit_height()
     def set_note(self, t): self.note = t; self.update()
     def fit_scale(self):
         if self.img is None or self.img.isNull(): return 1.0
@@ -480,61 +678,59 @@ class FxSliders(QScrollArea):
     """The sliders the effect will have in the inspector (what was exposed, and the Parameter blocks). Moving one here
     changes the preview only; the node's own value is the effect's starting value."""
     def __init__(self, win):
-        super().__init__(); self.win = win; self.setWidgetResizable(True); self._sig = None; self._w = {}
+        super().__init__(); self.win = win; self.setWidgetResizable(True); self._sig = None; self._host = None
         self.body = QWidget(); self.setWidget(self.body); self.lay = QVBoxLayout(self.body); self.lay.setContentsMargins(4, 4, 4, 4); self.lay.setSpacing(4)
 
     def set_specs(self, specs, labels, values):
-        sig = json.dumps([(s[0], s[1], s[2], s[4], s[5]) for s in specs], default=str)
+        sig = json.dumps([[(s[0], s[1], s[2], s[4], s[5]) for s in specs], self.win.doc.graph.get("ui"), self.win.name_edit.text(), self.win.desc_edit.text()], default=str)
         if sig != self._sig:
-            self._sig = sig; self._rebuild(specs, labels, values)
+            self._sig = sig
+            try: self._rebuild(specs, labels, values)
+            except Exception as ex:                      # never leave the panel silently empty
+                traceback.print_exc(); t = QLabel("Settings preview failed: %s: %s" % (type(ex).__name__, ex)); t.setWordWrap(True); self.lay.addWidget(t)
         else: self.set_values(values)
 
     def _rebuild(self, specs, labels, values):
         while self.lay.count():
-            it = self.lay.takeAt(0)
-            if it.widget() is not None: it.widget().setParent(None); it.widget().deleteLater()
-        self._w = {}
+            it = self.lay.takeAt(0); w = it.widget()           # keep the widget: the item forgets it once it is unparented
+            if w is not None: w.hide(); w.deleteLater()
+        self._host = None
         if not specs:
-            t = QLabel("No sliders yet. Press the key button next to a parameter on a block (or add a Parameter block) to offer it here and in the inspector.")
-            t.setWordWrap(True); t.setObjectName("Dim"); self.lay.addWidget(t)
-        for key, label, kind, dflt, lo, hi in specs:
-            row = QWidget(); h = QHBoxLayout(row); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(6)
-            if key in labels:                                  # an exposed parameter: its slider name can be changed here
-                nid, pk = labels[key]; ed = QLineEdit(label); ed.setFixedWidth(130); ed.setToolTip("Name of this slider in the inspector")
-                ed.editingFinished.connect(lambda ed=ed, nid=nid, pk=pk: self.win.rename_expose(nid, pk, ed.text())); h.addWidget(ed)
-            else:
-                lb = QLabel(label); lb.setFixedWidth(130); h.addWidget(lb)
-            cur = values.get(key, dflt)
-            if kind in ("float", "int"):
-                w = NumberField(float(cur), lo, hi, _dec_for(lo, hi, kind), "", "", scrub=_scrub_for(lo, hi, kind)); w.changed.connect(lambda v, key=key, kind=kind: self.win.slider_changed(key, int(round(v)) if kind == "int" else float(v)))
-            elif kind == "bool":
-                w = Toggle("", bool(cur)); w.toggled.connect(lambda v, key=key: self.win.slider_changed(key, bool(v)))
-            elif kind == "choice":
-                w = ComboBox()
-                for val, lab in lo: w.addItem(lab, val)
-                ix = w.findData(cur); w.setCurrentIndex(max(0, ix)); w.currentIndexChanged.connect(lambda _i, w=w, key=key: self.win.slider_changed(key, w.currentData()))
-            else:
-                w = QPushButton(""); w.setFixedSize(60, 22); FxNode._paint_swatch(w, str(cur))
-                w.clicked.connect(lambda _=False, w=w, key=key: self._pick(w, key))
-            h.addWidget(w, 1); self._w[key] = w; self.lay.addWidget(row)
-        self.lay.addStretch()
+            t = QLabel("No settings yet. Add an input block, or press the key button next to a parameter on a block.")
+            t.setWordWrap(True); t.setObjectName("Dim"); self.lay.addWidget(t); self.lay.addStretch(); return
+        pm = QPixmap(72, 41); pm.fill(QColor("#111111")); img = self.win.preview.img
+        if img is not None and not img.isNull():
+            pm = QPixmap.fromImage(img).scaled(72, 41, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation).copy(0, 0, 72, 41)
+        def grip(key):
+            g = DragHandle(lambda pos, key=key: self._host.area.drag(key, pos), lambda: self._host.area.drop())
+            if key in labels:                                  # double-click: rename this setting
+                g.setToolTip("Drag to move. Double-click to rename.")
+                g.mouseDoubleClickEvent = lambda e, key=key, old=next(s[1] for s in specs if s[0] == key): self._rename(labels[key], old)
+            return g
+        card, self._host = fx_card_preview.build(self.win.name_edit.text(), self.win.desc_edit.text(), specs, values,
+                                                 self.win.doc.graph.get("ui"), pm, self.win.slider_changed, grip,
+                                                 self.win.doc.graph, self._source_image(), getattr(self.win.app, "proj", None))
+        self._host.area.done = self.win.doc.set_ui
+        self.lay.addWidget(card); self.lay.addStretch()
+
+    def _source_image(self):
+        a = self.win.engine.base
+        return None if a is None else QImage(a.tobytes(), a.shape[1], a.shape[0], a.shape[1] * 4, QImage.Format_ARGB32).copy()
+
+    def _rename(self, where, old):
+        text, ok = QInputDialog.getText(self, "Rename setting", "Name", text=old)
+        if ok and text.strip(): QTimer.singleShot(0, lambda: self.win.rename_expose(where[0], where[1], text.strip()))
 
     def _pick(self, btn, key):
         open_color_popup(btn, self.win.engine.values.get(key, "#ffffff"), lambda c: FxNode._paint_swatch(btn, c),
                          lambda c: (FxNode._paint_swatch(btn, c), self.win.slider_changed(key, c)), at_cursor=True)
 
     def set_values(self, values):
-        for key, w in self._w.items():
-            if key not in values: continue
-            v = values[key]
-            try:
-                if isinstance(w, NumberField): w.setValue(float(v))
-                elif isinstance(w, Toggle): w.setChecked(bool(v))
-                elif isinstance(w, ComboBox):
-                    ix = w.findData(v)
-                    if ix >= 0: w.blockSignals(True); w.setCurrentIndex(ix); w.blockSignals(False)
-                elif isinstance(w, QPushButton): FxNode._paint_swatch(w, str(v))
-            except Exception: pass
+        if self._host is None: return
+        for key, (setter, _d) in self._host.cards["preview"]["set"].items():
+            if key in values:
+                try: setter(values[key])
+                except Exception: traceback.print_exc()
 
 
 # ── the window ────────────────────────────────────────────────────────────────
@@ -570,16 +766,25 @@ class FxNodeEditor(QWidget):
                             ("copy", "Copy (Ctrl+C)", self.copy_selected), ("paste", "Paste (Ctrl+V)", lambda: self.paste_clip(None)), ("delete", "Delete (Del)", self.delete_selected)):
             top.addWidget(tool("", tip, cb, icon=ic, isize=20))
         top.addWidget(tool("", FX_HELP, None, icon="help", isize=20))
+        self.debug_btn = QPushButton("Debug"); self.debug_btn.setCheckable(True); self.debug_btn.setToolTip("Show / hide Shader Graph Debug Inspector")
+        self.debug_btn.toggled.connect(self._toggle_debug); top.addWidget(self.debug_btn)
         save = QPushButton("Save"); save.setObjectName("Accent"); save.setToolTip("Save the effect (Ctrl+S)"); save.clicked.connect(lambda *_: self.on_save()); top.addWidget(save)
         root.addLayout(top)
 
         self.scene = FxScene(self); self.view = FxView(self.scene, self)
         left = QWidget(); ll = QVBoxLayout(left); ll.setContentsMargins(0, 0, 0, 0); ll.setSpacing(6)
         self.search = QLineEdit(); self.search.setPlaceholderText("Search blocks..."); self.search.textChanged.connect(self._filter_palette); ll.addWidget(self.search)
-        self.palette = FxPalette(); self.palette.itemDoubleClicked.connect(self._palette_add); ll.addWidget(self.palette, 1)
+        pal_row = QHBoxLayout(); pal_row.setContentsMargins(0, 0, 0, 0); pal_row.setSpacing(4)
+        self.cat_rail = FxCatRail()
+        self.palette = FxPalette(); self.palette.itemDoubleClicked.connect(self._palette_add)
+        self.cat_rail.set_categories(self.palette._cats_order)
+        self.cat_rail.picked.connect(self.palette.scroll_to_cat)
+        self.palette.active_cat.connect(self.cat_rail.set_active)
+        pal_row.addWidget(self.cat_rail); pal_row.addWidget(self.palette, 1)
+        ll.addLayout(pal_row, 1)
 
         right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(6)
-        self.preview = FxPreviewWidget(); rl.addWidget(self.preview, 1)
+        self.preview = FxPreviewWidget(); rl.addWidget(self.preview)
         tr = QHBoxLayout(); tr.setSpacing(4)
         self.play_b = tool("", "Play / Pause (Space)", self.toggle_play, icon="play", isize=20); set_play_icon(self.play_b, True)
         tr.addWidget(self.play_b)
@@ -593,12 +798,16 @@ class FxNodeEditor(QWidget):
         self.src_btn = QPushButton("Choose..."); self.src_btn.setToolTip("The picture the preview uses (a media of the project, a file, or a test picture)"); self.src_btn.clicked.connect(lambda *_: self._source_menu()); sr.addWidget(self.src_btn, 1)
         rl.addLayout(sr)
         self.info_lbl = QLabel(""); self.info_lbl.setObjectName("Dim"); self.info_lbl.setWordWrap(True); rl.addWidget(self.info_lbl)
-        st = QLabel("Sliders of the effect"); st.setObjectName("PanelTitle"); rl.addWidget(st)
-        self.sliders = FxSliders(self); self.sliders.setMinimumHeight(110); self.sliders.setMaximumHeight(230); rl.addWidget(self.sliders)
+        st = QLabel("Effect settings (as in the program)"); st.setObjectName("PanelTitle"); rl.addWidget(st)
+        self.sliders = FxSliders(self); self.sliders.setMinimumHeight(220); rl.addWidget(self.sliders, 1)
+        self.debug_box = QTextEdit(); self.debug_box.setReadOnly(True); self.debug_box.setVisible(False)
+        self.debug_box.setMinimumHeight(140); self.debug_box.setMaximumHeight(240)
+        self.debug_box.setStyleSheet("QTextEdit{background:#12151c;color:#cbd5e1;border:1px solid #334155;border-radius:6px;font-family:Consolas,monospace;font-size:11px;}")
+        rl.addWidget(self.debug_box)
 
         body = QSplitter(Qt.Horizontal); body.setHandleWidth(8); body.setChildrenCollapsible(False)
         body.addWidget(left); body.addWidget(self.view); body.addWidget(right)
-        body.setSizes([210, 700, 400]); body.setStretchFactor(0, 0); body.setStretchFactor(1, 1); body.setStretchFactor(2, 0)
+        body.setSizes([275, 660, 400]); body.setStretchFactor(0, 0); body.setStretchFactor(1, 1); body.setStretchFactor(2, 0)
         root.addWidget(body, 1)
 
         self._compile_timer = QTimer(self); self._compile_timer.setSingleShot(True); self._compile_timer.setInterval(120); self._compile_timer.timeout.connect(self._compile_now)
@@ -642,13 +851,14 @@ class FxNodeEditor(QWidget):
     def edit_param(self, nid, key, value):
         self.quiet(lambda: self.doc.set_param(nid, key, value))
         n = self.doc.node(nid)
-        if n is not None and key in (n.get("ex") or {}): self._values_user.pop(exposed_key(nid, key), None)      # the node's own value is the slider's start value
+        if n is not None and key in exposed_of(n): self._values_user.pop(exposed_key(nid, key), None)      # the node's own value is the slider's start value
 
     def toggle_expose(self, nid, key, on):
         n = self.doc.node(nid)
         if n is None: return
         spec = FX_NODE_TYPES[n["type"]]; ps = param_spec(n["type"], key)
         label = "%s %s" % (spec["title"], ps[1]) if ps else key
+        if n["type"] in ("sh_angle2d", "sh_angle3d") and ps: label = ps[1]          # these names make the inspector show dials
         self.doc.set_expose(nid, key, bool(on), label if on else None)
 
     def rename_expose(self, nid, key, text):
@@ -667,7 +877,9 @@ class FxNodeEditor(QWidget):
         typ = it.data(Qt.UserRole)
         if typ: self.add_node(typ, self.view.mapToScene(self.view.viewport().rect().center()))
 
-    def _filter_palette(self, q): self.palette.fill(q.strip())
+    def _filter_palette(self, q):
+        self.palette.fill(q.strip())
+        if hasattr(self, "cat_rail"): self.cat_rail.set_categories(self.palette._cats_order)
 
     def open_search(self, scene_pos):
         pop = FxSearchPopup(self); pos = QPointF(scene_pos)
@@ -719,17 +931,64 @@ class FxNodeEditor(QWidget):
         self.engine.values = {s[0]: self._values_user.get(s[0], s[3]) for s in specs}
         labels = {}
         for n in self.doc.graph["nodes"]:
-            for pk in (n.get("ex") or {}): labels[exposed_key(n["id"], pk)] = (n["id"], pk)
+            for pk in exposed_of(n): labels[exposed_key(n["id"], pk)] = (n["id"], pk)
         self.sliders.set_specs(specs, labels, self.engine.values)
-        if not ok: self.say(self.engine.error or "error", "err"); self.preview.set_note(self.engine.error or ""); return
+        if not ok:
+            self.say(self.engine.error or "error", "err"); self.preview.set_note(self.engine.error or "")
+            self._refresh_debug()
+            return
         self.preview.set_note("")
         warn = self.engine.warnings
         self.info_lbl.setText(("  ".join(warn)) if warn else ""); self.info_lbl.setStyleSheet("color:#f0b429;" if warn else "")
         self.say("Ready" + ("  (warning: %s)" % warn[0] if warn else ""), "warn" if warn else "ok")
         self._frame_dirty = True
+        self._refresh_debug()
+
+    def _toggle_debug(self, on):
+        self.debug_box.setVisible(bool(on))
+        if on: self._refresh_debug()
+
+    def _refresh_debug(self):
+        if not self.debug_box.isVisible(): return
+        lines = []
+        try:
+            from ..render import glfx as _GLX
+            lines.append(f"GPU Engine: {_GLX.status()}  (active={_GLX.active()})")
+        except Exception as ex:
+            lines.append(f"GPU Engine: unavailable ({ex})")
+        if self.engine.error:
+            lines.append(f"ERROR: {self.engine.error}")
+        fn = self.engine.fn
+        dbg = getattr(fn, "debug_info", None) if fn else None
+        if dbg:
+            lines.append(f"Nodes: {len(dbg.get('active_order', []))} active / {dbg.get('total_nodes', 0)} total  |  Culled (DCE): {dbg.get('culled_ids', [])}")
+            passes = dbg.get("passes", [])
+            lines.append(f"Passes ({len(passes)}): " + " -> ".join(p["kind"] for p in passes))
+            if dbg.get("warnings"):
+                lines.append("Warnings: " + " ; ".join(dbg["warnings"]))
+            if dbg.get("casts"):
+                lines.append("Auto-Casts: " + ", ".join(f"{a}({ft})->{b}({tt})" for a, ft, b, tt in dbg["casts"]))
+            for idx, ps in enumerate(passes):
+                lines.append(f"\n--- Pass {idx} [{ps['kind']}] ---")
+                # Show void main() onwards so it's easy to read
+                frag = ps.get("frag", "")
+                pos = frag.find("void main()")
+                lines.append(frag[pos:] if pos >= 0 else frag)
+        else:
+            lines.append("No compiled shader debug info (legacy or failed graph).")
+        self.debug_box.setPlainText("\n".join(lines))
 
     def slider_changed(self, key, value):
-        self._values_user[key] = value; self.engine.set_value(key, value); self._frame_dirty = True
+        self.engine.set_value(key, value); self._frame_dirty = True
+        for n in self.doc.graph.get("nodes", []):                      # the value set here becomes the effect's start value
+            pk = next((k for k in exposed_of(n) if exposed_key(n["id"], k) == key), None)
+            if n["type"].startswith("fx_param") and (n["p"].get("key") or ("color" if n["type"] == "fx_param_color" else "amount")) == key: pk = "value"
+            if pk:
+                self._values_user.pop(key, None); self.edit_param(n["id"], pk, value)
+                ws = getattr(self.scene.items_by_id.get(n["id"]), "row_widgets", {}).get(pk)
+                if ws and isinstance(ws[0], NumberField): ws[0].setValue(float(value))
+                return
+        self._values_user[key] = value
 
     def toggle_play(self):
         self._playing = not self._playing
@@ -758,6 +1017,13 @@ class FxNodeEditor(QWidget):
 
     def showEvent(self, e): super().showEvent(e); self.timer.start()
     def hideEvent(self, e): super().hideEvent(e); self.timer.stop()
+
+    def refresh_theme(self):
+        for n in self.scene.items_by_id.values(): n.refresh_theme()
+        for l in self.scene.link_items: l.update()
+        self.palette.viewport().update()
+        if hasattr(self, "cat_rail"): self.cat_rail.update()
+        self.view.viewport().update()
 
     def _choose_default_source(self):
         spec = None

@@ -32,6 +32,12 @@ class MainWindow(Bone2DMixin, AutosaveMixin, MediaPreviewMixin, RecordMixin, Pro
     def __init__(self):
         super().__init__(); self.setWindowTitle('MiniCut'); self.resize(1440,900); self.setMinimumSize(900,600)
         self.settings=Settings(); CFG['frame_cache']=self.settings['frame_cache']; CFG['hw_decode']=self.settings['hw_decode']; CFG['bake']=self.settings['bake']; CFG['fx_adapt']=self.settings['fx_adapt']; CFG['export_preset']=self.settings['export_preset']; CFG['show_build_preview']=self.settings['show_build_preview']; CFG['render_threads']=int(self.settings['render_threads']); CFG['bake_max_gb']=self.settings['bake_max_gb']; CFG['encode_hw']=self.settings['encode_hw']; CFG['proxy_height']=self.settings['proxy_height']; CFG['proxy_quality']=self.settings['proxy_quality']; CFG['proxy_budget_gb']=self.settings['proxy_budget_gb']; self.proj=None; self.t=0.0; self.sel=None; self.snap_on=self.settings['snap']; self.playing=False; self._mprev=None; self._undo=[]; self._redo=[]; self._last_state=None; self._clip_copy=None
+        self.cursor_aura = None
+        try:
+            from .shared.bibata_cursor import CursorAuraOverlay, install_bibata_cursor
+            if QApplication.instance(): install_bibata_cursor(QApplication.instance())
+            self.cursor_aura = CursorAuraOverlay()
+        except Exception: pass
         self.thumbs=ThumbStore(); self.pool=MediaPool(use_proxy=self.settings['proxy_preview']); self.renderer=Renderer(self.pool); self.audio=AudioPlayer(); self.timer=QTimer(self); self.timer.setInterval(self.frame_ms()); self.timer.timeout.connect(self.tick); self._last_tick=time.monotonic(); self.audio_seek_timer=QTimer(self); self.audio_seek_timer.setSingleShot(True); self.audio_seek_timer.setInterval(60); self.audio_seek_timer.timeout.connect(self._restart_audio_after_seek); QTimer.singleShot(400, self._init_gl)
         EXPORTS.max_parallel=int(self.settings['export_parallel']); EXPORTS.job_finished.connect(self._on_export_finished)
         from .shared.ui import FadeStack; self.stack=FadeStack(); self.setCentralWidget(self.stack); self.home=QWidget(); self.stack.addWidget(self.home); self._build_home(); self.home_toast=Toast(self.home); self.toast=self.home_toast; self.editor=QWidget(); self.stack.addWidget(self.editor); self.apply_shortcuts(); self.show_home(); self.autosave_apply()
@@ -111,14 +117,20 @@ class MainWindow(Bone2DMixin, AutosaveMixin, MediaPreviewMixin, RecordMixin, Pro
     def closeEvent(self,e):
         self.finish_record(); self.exit_media_preview()
         self.stop_play()
+        headless = bool(os.environ.get("MINICUT_NO_CLOSE_PROMPT")) or QApplication.platformName() == "offscreen"
         if EXPORTS.active():
-            ans=QMessageBox.question(self,'MiniCut','Exports are still running. Cancel them and close?',QMessageBox.Yes|QMessageBox.No)
-            if ans!=QMessageBox.Yes:e.ignore();return
+            if not headless:
+                ans=QMessageBox.question(self,'MiniCut','Exports are still running. Cancel them and close?',QMessageBox.Yes|QMessageBox.No)
+                if ans!=QMessageBox.Yes:e.ignore();return
             EXPORTS.shutdown()
-        if self.proj and self.stack.currentWidget()==self.editor:
+        if not headless and self.proj and self.stack.currentWidget()==self.editor:
             ans=QMessageBox.question(self,'MiniCut','Save this project before exiting?',QMessageBox.Save|QMessageBox.Discard|QMessageBox.Cancel)
             if ans==QMessageBox.Cancel:e.ignore();return
             if ans==QMessageBox.Save:self.save_project()
+        try:
+            if getattr(self, "cursor_aura", None): self.cursor_aura.close()
+        except Exception: pass
+        self._retire_renderer()
         self.save_layout()
         e.accept()
 
@@ -136,6 +148,25 @@ def app_icon():
     return ic
 
 
+def ui_scale_for(width, height):
+    """How much to shrink the interface so it keeps its proportions on a screen smaller than it was drawn for."""
+    return round(max(0.65, min(1.0, width / 1440.0, height / 860.0)), 2)
+
+
+def fit_ui_scale():
+    """Windows: set Qt's scale factor from the free screen area (must run before QApplication exists)."""
+    if os.name != "nt" or "QT_SCALE_FACTOR" in os.environ: return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT(); u = ctypes.windll.user32
+        if not u.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0): return          # work area (without the taskbar)
+        dpi = getattr(u, "GetDpiForSystem", lambda: 96)() or 96
+        f = ui_scale_for((r.right - r.left) * 96 / dpi, (r.bottom - r.top) * 96 / dpi)
+        if f < 1.0: os.environ["QT_SCALE_FACTOR"] = str(f)
+    except Exception as ex: print("ui scale:", ex)
+
+
 def main():
     try:
         from . import crashlog; crashlog.install_qt()          # Patch 36: Qt's warnings / fatal messages also go to ~/.minicut/crash.log
@@ -144,7 +175,8 @@ def main():
         try:
             import ctypes; ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MiniCut.Editor")      # so the taskbar shows our icon, not python's
         except Exception: pass
-    app=QApplication(sys.argv); app.setApplicationName('MiniCut'); app.setStyle('Fusion'); app.setStyleSheet(QSS)
+    fit_ui_scale()
+    app=QApplication(sys.argv); app.setApplicationName('MiniCut'); app.setStyle('Fusion'); app.setStyleSheet(build_qss(QSS))
     try:
         from .shared.ui import TipManager; TipManager.install(app)          # rounded tooltips with a TIP badge
     except Exception as ex: print('tips init failed', ex)

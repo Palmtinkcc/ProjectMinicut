@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"levels": 4, "boost": 50, "detail": 70, "width": 3.0, "color": "#200020"},
+    {"levels": 8, "boost": 0, "width": 1.0}
+  ]
+}

@@ -7,6 +7,7 @@
 Both snap to the centre and the edges of the media. Alt, or the Snap button of the timeline switched off, turns the snapping off.
 Mixed into Viewport (see viewport.py); this file only holds the point logic.
 """
+from ..render.renderer import text_at
 from ..shared.deps import *
 from ..shared.core import prop_at, set_prop
 from ..render.effects import FX
@@ -59,7 +60,7 @@ def apply_origin(app, c, lt, o1, st, o0, bs):
 
 def set_origin_now(app, c, ox, oy):
     """Set the origin from a number field: the state of the clip at the playhead is the starting point. Returns False when the media has no size yet."""
-    lt = app.t - c["start"]; bs = app.renderer.base_size(app.proj, c)
+    lt = app.t - c["start"]; bs = app.renderer.base_size(app.proj, text_at(c, app.t - c["start"]))
     st = {k: prop_at(c, k, lt) for k in ("x", "y", "sx", "sy", "rot")}
     if not bs: c["origin"] = [float(ox), float(oy)]; return False
     apply_origin(app, c, lt, (ox, oy), st, clip_origin(c), bs); return True
@@ -169,7 +170,7 @@ class PointOverlay:
         if tr and tr["locked"]: return False
         self._pt_last = it["eid"] or "org"
         if it["kind"] == "fx": self.drag = {"mode": "fxc", "item": it}; return True
-        bs = app.renderer.base_size(app.proj, c)
+        bs = app.renderer.base_size(app.proj, text_at(c, app.t - c["start"]))
         if not bs: return False
         lt = app.t - c["start"]
         self.drag = {"mode": "org", "item": it, "clip": c, "before": app.begin(), "lt": lt, "bs": bs, "o0": clip_origin(c),

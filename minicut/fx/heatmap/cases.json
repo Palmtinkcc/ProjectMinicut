@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"palette": "viridis", "contrast": 60, "mode": "overlay", "opacity": 75, "seed": 4},
+    {"palette": "cool", "opacity": 0}
+  ]
+}

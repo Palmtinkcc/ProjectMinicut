@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"jitter": 60, "flicker": 50, "glow": 80, "opacity": 70, "seed": 4},
+    {"opacity": 0}
+  ]
+}

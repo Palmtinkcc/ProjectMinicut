@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"height": 90, "speed": 1.6, "squash": 80},
+    {"height": 70, "speed": 0.9, "squash": 0}
+  ]
+}

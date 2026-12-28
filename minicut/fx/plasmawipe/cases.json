@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"progress": 55, "scale": 45, "speed": 2.0, "c1": "#00ff88", "c2": "#4422ff"},
+    {"progress": 0},
+    {"progress": 90, "reverse": true}
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"distance": 120, "angle": 35, "speed": 1.1},
+    {"distance": 0}
+  ]
+}

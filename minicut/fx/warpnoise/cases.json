@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"scale": 40, "warp": 80, "mode": "overlay", "opacity": 70, "seed": 5},
+    {"opacity": 0}
+  ]
+}

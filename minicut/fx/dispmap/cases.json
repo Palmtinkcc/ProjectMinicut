@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"source": "self", "strength": 50, "angle": 30, "smooth": 3},
+    {"source": "self", "strength": 40, "angle": -45, "smooth": 0},
+    {"source": "noise", "strength": 60, "scale": 50, "smooth": 4, "seed": 4}
+  ]
+}

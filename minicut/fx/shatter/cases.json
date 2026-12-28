@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {},
+    {"progress": 45, "pieces": 18, "power": 80, "fall": 60, "x": 35, "y": 40, "seed": 4},
+    {"progress": 0},
+    {"progress": 100}
+  ]
+}

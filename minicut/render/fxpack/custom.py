@@ -301,6 +301,12 @@ FX_NODE_TYPES.update({
 # Nodes whose own parameters are settings of the node itself (never wired from other nodes)
 for _t in ("fx_param_float", "fx_param_int", "fx_param_color", "fx_constant"): FX_NODE_TYPES[_t]["nosock"] = True
 
+from .shader_nodes import SHADER_NODE_TYPES
+from .shader_compiler import is_shader_graph, compile_shader_graph
+FX_NODE_TYPES.update(SHADER_NODE_TYPES)
+for _t in ("sh_value", "sh_color"):
+    if _t in FX_NODE_TYPES: FX_NODE_TYPES[_t]["nosock"] = True
+
 
 def in_sockets(typ: str) -> list:
     """The input sockets of a node type, in order: [(label, kind, param_key or None)].
@@ -308,18 +314,28 @@ def in_sockets(typ: str) -> list:
     driven by another node). A link's 'ti' is the position in this list."""
     spec = FX_NODE_TYPES.get(typ)
     if not spec: return []
-    socks = [(lab, kind, None) for lab, kind in spec.get("ins", [])]
+    socks = []; seen_pk = set()
+    for item in spec.get("ins", []):
+        if len(item) >= 3:
+            socks.append((item[0], item[1], item[2]))
+            if item[2]: seen_pk.add(item[2])
+        else:
+            socks.append((item[0], item[1], None))
     if not spec.get("nosock"):
         for ps in spec.get("params", []):
+            if ps[0] in seen_pk: continue
             if ps[2] in ("float", "int"): socks.append((ps[1], "float", ps[0]))
             elif ps[2] == "color": socks.append((ps[1], "color", ps[0]))
     return socks
 
 
-def out_kind(typ: str):
-    """What the output sockets of a node type carry: 'image', 'float', 'color' (None = no output)."""
+def out_kind(typ: str, slot: int = 0):
+    """What the output sockets of a node type carry: 'image', 'float', 'vec2', 'vec3', 'color' (None = no output)."""
     spec = FX_NODE_TYPES.get(typ, {})
-    return spec.get("out_type") if spec.get("outs") else None
+    if not spec.get("outs"): return None
+    ots = spec.get("out_types")
+    if ots and 0 <= slot < len(ots): return ots[slot]
+    return spec.get("out_type")
 
 
 def exposed_key(nid, pkey) -> str:
@@ -706,15 +722,10 @@ _FX_HELPERS.update({"_fx_cf": _fx_cf, "_fx_ci": _fx_ci, "_fx_pf": _fx_pf, "_fx_p
 
 
 def compile_effect(fx_graph: dict, param_specs: list) -> types.FunctionType:
-    """Compile a FX node graph into  fn(img, p, ctx) -> BGRA uint8  (same size as img).
-
-    Only the nodes that lead to the Output node are compiled and run. Raises ValueError with a readable message for a
-    graph that cannot work (no Output, a loop, a link between different socket types). Soft problems (an input that is
-    not connected -> the original picture is used) are listed in  fn._fx_warnings.
-
-    A number / colour parameter of a node is, in this order: the value of the node that is linked to its socket, the
-    value of the effect's own slider when the parameter is exposed (node['ex']), or the value typed on the node."""
+    """Compile a FX node graph into  fn(img, p, ctx) -> BGRA uint8  (same size as img)."""
     graph = fx_graph or {}
+    if is_shader_graph(graph):
+        return compile_shader_graph(graph)
     nodes = {}
     for n in graph.get("nodes", []):
         if isinstance(n, dict) and "id" in n and n.get("type") in FX_NODE_TYPES: nodes[str(n["id"])] = n
@@ -861,6 +872,20 @@ def compile_effect(fx_graph: dict, param_specs: list) -> types.FunctionType:
     return fn
 
 
+# Input blocks: their values are settings of the effect without pressing the key button.
+AUTO_INPUT_TYPES = ("sh_value", "sh_color", "fx_constant", "sh_angle2d", "sh_angle3d", "sh_area")
+
+
+def exposed_of(n: dict) -> dict:
+    """{param key: slider name} of one node."""
+    ex = n.get("ex") if isinstance(n.get("ex"), dict) else {}
+    typ = n.get("type")
+    if typ not in AUTO_INPUT_TYPES or typ not in FX_NODE_TYPES: return ex
+    spec = FX_NODE_TYPES[typ]; own = typ in ("sh_angle2d", "sh_angle3d", "sh_area")
+    auto = {ps[0]: (ps[1] if own or ps[0] == "hdr" else spec["title"]) for ps in spec.get("params", []) if ps[2] != "text"}
+    return {**auto, **ex}
+
+
 def collect_param_specs(graph: dict) -> list:
     """The sliders the effect offers in the inspector: one for every Parameter node and one for every exposed node
     parameter (an exposed parameter that another node already drives is left out - the slider would do nothing)."""
@@ -888,8 +913,8 @@ def collect_param_specs(graph: dict) -> list:
                     else: specs.append((key, label, "float", val, lo, hi))
             except (TypeError, ValueError): continue
             continue
-        ex = n.get("ex") or {}
-        if not isinstance(ex, dict) or not ex: continue
+        ex = exposed_of(n)
+        if not ex: continue
         socks = in_sockets(typ); sock_of = {pk: i for i, (_l, _k, pk) in enumerate(socks) if pk is not None}
         for ps in spec.get("params", []):
             key, kind_p = ps[0], ps[2]
@@ -987,6 +1012,9 @@ def load_all():
             fx_params = [tuple(ps) for ps in params if isinstance(ps, (list, tuple)) and len(ps) >= 6]
             try:
                 _register_fx(eid, cat, title, fx_params, fn, help=meta.get("description", ""))
+                if hasattr(fn, "build_glfx"):
+                    from .. import glfx_lib as _glx_lib
+                    _glx_lib.GL_FX[eid] = (lambda p, c, w, h, opaque, _fn=fn: _fn.build_glfx(p, c, w, h))
                 seen.add(eid)
             except Exception as ex:
                 print("[custom_fx] register failed %s: %s" % (eid, ex))

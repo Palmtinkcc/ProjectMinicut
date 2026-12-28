@@ -4,6 +4,8 @@ Built-in effects are shown read-only; only custom effects can be edited/deleted.
 """
 from ..shared.deps import *
 from ..shared.widgets import *
+from ..shared.ui import Btn
+from .preview_widgets import pal
 from ..render.effects import FX
 from ..render.fxpack.custom import (
     CUSTOM_REGISTRY, CUSTOM_FX_DIR, delete_effect, export_effect,
@@ -21,92 +23,43 @@ class FxLibraryPanel(QWidget):
     def __init__(self, app):
         super().__init__(); self.app = app
         self.setMinimumWidth(320)
-        self.setStyleSheet("background:#0d1f1f; color:#d0fff6;")
-        root = QVBoxLayout(self); root.setContentsMargins(10,10,10,10); root.setSpacing(8)
+        c = pal()
+        self.setStyleSheet(
+            "QWidget{background:%(card)s;color:%(text)s;font-size:13px;}"
+            "QLineEdit,QComboBox{background:%(field)s;border:1px solid %(line)s;border-radius:8px;padding:6px 10px;}"
+            "QListWidget{background:transparent;border:none;outline:none;}"
+            "QListWidget::item{background:%(field)s;border-radius:8px;padding:10px;margin-bottom:6px;}"
+            "QListWidget::item:selected{background:%(accent)s;color:#06121a;}" % c)
+        root = QVBoxLayout(self); root.setContentsMargins(16, 16, 16, 16); root.setSpacing(10)
 
-        # ── Header ─────────────────────────────────────────────────────────
-        hdr = QHBoxLayout()
-        title = QLabel("Effect Library"); title.setStyleSheet("font-size:15px;font-weight:bold;color:#80ffe8;")
-        hdr.addWidget(title); hdr.addStretch()
+        title = QLabel("My effects"); title.setStyleSheet("font-size:18px;font-weight:700;"); root.addWidget(title)
+        hint = QLabel("Make your own effect, or open one you already have."); hint.setStyleSheet("color:%s;" % c["dim"]); root.addWidget(hint)
+        root.addWidget(Btn("Create a new effect", "plus", "accent", "Open the node editor", lambda: self.open_editor.emit(""), h=44))
 
-        new_btn = QPushButton("+ New")
-        new_btn.setToolTip("Create a new custom effect with the node editor")
-        new_btn.setStyleSheet("QPushButton{background:#006655;color:#d0fff6;border:none;border-radius:4px;padding:4px 12px;}"
-                              "QPushButton:hover{background:#00896e;}")
-        new_btn.clicked.connect(lambda: self.open_editor.emit(""))
-
-        imp_btn = QPushButton("Import .mcfx")
-        imp_btn.setStyleSheet("QPushButton{background:#112828;color:#80ffe8;border:1px solid #1a4040;border-radius:4px;padding:4px 10px;}"
-                              "QPushButton:hover{background:#1a4040;}")
-        imp_btn.clicked.connect(self._on_import)
-
-        cat_btn = QPushButton("Categories…")
-        cat_btn.setStyleSheet("QPushButton{background:#112828;color:#80ffe8;border:1px solid #1a4040;border-radius:4px;padding:4px 10px;}"
-                              "QPushButton:hover{background:#1a4040;}")
-        cat_btn.clicked.connect(self._on_manage_cats)
-
-        for b in (new_btn, imp_btn, cat_btn): hdr.addWidget(b)
-        root.addLayout(hdr)
-
-        # ── Search + filter ────────────────────────────────────────────────
         sf = QHBoxLayout(); sf.setSpacing(6)
-        self.search = QLineEdit(); self.search.setPlaceholderText("Search effects…")
-        self.search.setStyleSheet("QLineEdit{background:#112828;color:#d0fff6;border:1px solid #1a4040;border-radius:4px;padding:4px 8px;}")
-        self.search.textChanged.connect(self._refresh)
-
-        self.cat_filter = QComboBox()
-        self.cat_filter.setStyleSheet("QComboBox{background:#112828;color:#d0fff6;border:1px solid #1a4040;border-radius:4px;padding:3px 6px;min-width:100px;}")
-        self.cat_filter.currentTextChanged.connect(self._refresh)
-
-        self.show_builtin = QCheckBox("Built-in")
-        self.show_builtin.setChecked(True)
-        self.show_builtin.setStyleSheet("color:#8ab8b0;")
-        self.show_builtin.toggled.connect(self._refresh)
-
-        sf.addWidget(self.search,1); sf.addWidget(self.cat_filter); sf.addWidget(self.show_builtin)
+        self.search = QLineEdit(); self.search.setPlaceholderText("Search…"); self.search.textChanged.connect(self._refresh)
+        self.cat_filter = QComboBox(); self.cat_filter.currentTextChanged.connect(self._refresh)
+        self.show_builtin = QCheckBox("Show built-in"); self.show_builtin.toggled.connect(self._refresh)
+        sf.addWidget(self.search, 1); sf.addWidget(self.cat_filter); sf.addWidget(self.show_builtin)
         root.addLayout(sf)
 
-        # ── Effect list ────────────────────────────────────────────────────
-        self.list_w = QListWidget()
-        self.list_w.setStyleSheet("""
-            QListWidget{background:#0a1a1a;border:1px solid #1a4040;border-radius:4px;}
-            QListWidget::item{padding:6px 8px;border-bottom:1px solid #0d2525;}
-            QListWidget::item:selected{background:#006655;}
-            QListWidget::item:hover{background:#112828;}
-        """)
-        self.list_w.itemDoubleClicked.connect(self._on_dbl_click)
-        root.addWidget(self.list_w, 1)
+        self.list_w = QListWidget(); self.list_w.itemDoubleClicked.connect(self._on_dbl_click); root.addWidget(self.list_w, 1)
+        self.empty = QLabel("No effects here yet.\nPress “Create a new effect” to start."); self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setStyleSheet("color:%s;" % c["dim"]); root.addWidget(self.empty, 1)
 
-        # ── Action bar ─────────────────────────────────────────────────────
+        # shown only while one of your own effects is picked
         act = QHBoxLayout(); act.setSpacing(6)
-        self.edit_btn = QPushButton("Edit in node editor")
-        self.edit_btn.setEnabled(False)
-        self.edit_btn.setStyleSheet("QPushButton{background:#004a40;color:#80ffe8;border:1px solid #1a4040;border-radius:4px;padding:5px 10px;}"
-                                    "QPushButton:enabled:hover{background:#006655;}"
-                                    "QPushButton:disabled{color:#3a5a55;border-color:#1a3030;}")
-        self.edit_btn.clicked.connect(self._on_edit)
-
-        self.exp_btn = QPushButton("Export .mcfx")
-        self.exp_btn.setEnabled(False)
-        self.exp_btn.setStyleSheet("QPushButton{background:#112828;color:#80ffe8;border:1px solid #1a4040;border-radius:4px;padding:5px 10px;}"
-                                   "QPushButton:enabled:hover{background:#1a4040;}"
-                                   "QPushButton:disabled{color:#3a5a55;border-color:#1a3030;}")
-        self.exp_btn.clicked.connect(self._on_export)
-
-        self.del_btn = QPushButton("Delete")
-        self.del_btn.setEnabled(False)
-        self.del_btn.setStyleSheet("QPushButton{background:#3a0d0d;color:#ff8060;border:1px solid #5a1a1a;border-radius:4px;padding:5px 10px;}"
-                                   "QPushButton:enabled:hover{background:#5a1a1a;}"
-                                   "QPushButton:disabled{color:#3a2020;border-color:#2a1010;}")
-        self.del_btn.clicked.connect(self._on_delete)
-
-        exp_cat_btn = QPushButton("Export category…")
-        exp_cat_btn.setStyleSheet("QPushButton{background:#112828;color:#80ffe8;border:1px solid #1a4040;border-radius:4px;padding:5px 10px;}"
-                                  "QPushButton:hover{background:#1a4040;}")
-        exp_cat_btn.clicked.connect(self._on_export_category)
-
-        for b in (self.edit_btn, self.exp_btn, self.del_btn, exp_cat_btn): act.addWidget(b)
+        self.edit_btn = Btn("Edit", None, "soft", "Open in the node editor", self._on_edit, h=32)
+        self.exp_btn = Btn("Share as file", "share_file", "soft", "Save as a .mcfx file", self._on_export, h=32)
+        self.del_btn = Btn("Delete", "delete", "danger", "Delete this effect", self._on_delete, h=32)
+        for w in (self.edit_btn, self.exp_btn, self.del_btn): w.hide(); act.addWidget(w)
         root.addLayout(act)
+
+        # rarely needed: one quiet row at the bottom
+        more = QHBoxLayout(); more.setSpacing(6)
+        for text, fn in (("Import file", self._on_import), ("Categories", self._on_manage_cats), ("Export category", self._on_export_category)):
+            more.addWidget(Btn(text, None, "soft", text, fn, h=32))
+        more.addStretch(); root.addLayout(more)
 
         self.list_w.currentItemChanged.connect(self._on_sel_changed)
         self.reload()
@@ -141,7 +94,7 @@ class FxLibraryPanel(QWidget):
                 if q and q not in spec.get("title","").lower() and q not in cat.lower(): continue
                 item = QListWidgetItem("  %s" % spec.get("title", eid))
                 item.setData(Qt.UserRole, ("builtin", eid))
-                item.setForeground(QColor("#8ab8b0"))
+                item.setForeground(QColor(pal()["dim"]))
                 item.setToolTip("Built-in effect · %s" % cat)
                 self.list_w.addItem(item)
 
@@ -155,9 +108,12 @@ class FxLibraryPanel(QWidget):
             icon = "⚠ " if err else "✦ "
             item = QListWidgetItem("  %s%s" % (icon, name))
             item.setData(Qt.UserRole, ("custom", meta.get("id", eid)))
-            item.setForeground(QColor("#ff8060") if err else QColor("#00c4a0"))
+            item.setForeground(QColor("#ff8060") if err else QColor(pal()["text"]))
             item.setToolTip(("ERROR: " + err) if err else "%s · %s" % (cat, meta.get("description","")))
             self.list_w.addItem(item)
+
+        has = self.list_w.count() > 0
+        self.list_w.setVisible(has); self.empty.setVisible(not has); self._on_sel_changed()
 
     def _current_entry(self):
         it = self.list_w.currentItem()
@@ -166,9 +122,7 @@ class FxLibraryPanel(QWidget):
     def _on_sel_changed(self):
         e = self._current_entry()
         is_custom = e and e[0] == "custom"
-        self.edit_btn.setEnabled(bool(is_custom))
-        self.exp_btn.setEnabled(bool(is_custom))
-        self.del_btn.setEnabled(bool(is_custom))
+        for w in (self.edit_btn, self.exp_btn, self.del_btn): w.setVisible(bool(is_custom))
 
     def _on_dbl_click(self, item):
         e = item.data(Qt.UserRole)

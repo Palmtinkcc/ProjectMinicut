@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"strips": 24, "length": 120, "density": 80, "rate": 8, "seed": 4},
+    {"density": 0}
+  ]
+}

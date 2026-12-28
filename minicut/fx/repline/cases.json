@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"count": 8, "size": 45, "distance": 45, "angle": 25, "shrink": 40, "fade": 50, "center": 1},
+    {"count": 3, "angle": -90, "center": 0}
+  ]
+}

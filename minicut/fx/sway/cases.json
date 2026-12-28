@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 60, "speed": 1.3, "bend": 4.0, "anchor": "top"},
+    {"amount": 0}
+  ]
+}

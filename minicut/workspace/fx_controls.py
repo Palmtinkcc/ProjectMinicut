@@ -12,11 +12,13 @@ A cell is ("dial", prm), ("wheel", prm) or ("box", [prm_rx, prm_ry]); prm = (key
 import math, re
 import numpy as np
 from ..shared.deps import *
+from .keytracks import fx_colors
 from ..shared.ui import pal, _clamp, _font, Dial, NumberField, KeyDot
 
 _ANGLE_LABELS = {"angle", "direction", "rotate", "rotation", "start angle", "tilt", "tilt x", "turn y", "roll", "light direction", "shift direction", "twist"}
 _SPIN = re.compile(r"\(deg\s*/\s*s\)", re.I)
 _BOX_KEYS = ("rx", "ry")
+_AREA_KEYS = ("cx", "cy", "w", "h")          # the four settings of an Area block: one mini picture instead of four sliders
 _VERT = np.array([[-.5, -.5, -.5], [.5, -.5, -.5], [.5, .5, -.5], [-.5, .5, -.5], [-.5, -.5, .5], [.5, -.5, .5], [.5, .5, .5], [-.5, .5, .5]], np.float32)
 _FACES = [(0, 1, 2, 3), (5, 4, 7, 6), (4, 0, 3, 7), (1, 5, 6, 2), (4, 5, 1, 0), (3, 2, 6, 7)]      # the same faces, in the same order, as the Cube effect
 
@@ -31,17 +33,23 @@ def is_spin(label): return bool(_SPIN.search(label or ""))
 
 
 def is_angle(label, kind, lo, hi):
+    if kind in ("float", "int") and (label or "").endswith("°"): return True
     return kind in ("float", "int") and (label or "").strip().lower() in _ANGLE_LABELS and round(float(hi) - float(lo)) in (360, 720, 1440)
 
 
 def cell_params(cell):
-    return list(cell[1]) if cell[0] == "box" else [cell[1]]
+    return list(cell[1]) if cell[0] in ("box", "area") else [cell[1]]
+
+
+def _base(key):
+    """"rx" for both "rx" and an exposed block parameter such as "xab12_rx"."""
+    return key.rsplit("_", 1)[-1]
 
 
 def plan(typ, params):
     """The card is built in this order: normal rows stay as they are; angles and spin speeds that follow each other become one row
     of round controls (at most three per row)."""
-    keys = {p[0] for p in params}; box = all(k in keys for k in _BOX_KEYS) and any(p[1].strip().lower() == "roll" for p in params)
+    by = {p[0]: p for p in params}; box = any(p[1].strip().lower() == "roll" for p in params)
     items, cells = [], []
 
     def flush():
@@ -49,9 +57,15 @@ def plan(typ, params):
         del cells[:]
     for prm in params:
         key, label_, kind, dflt, lo, hi = prm
-        if box and key in _BOX_KEYS:
-            if key == _BOX_KEYS[0]: cells.append(("box", [p for p in params if p[0] in _BOX_KEYS]))
+        head = key[:-len(_base(key))]
+        if head and _base(key) in _AREA_KEYS and all(head + k in by for k in _AREA_KEYS):
+            if _base(key) == "cx": flush(); items.append(("cells", None, [("area", [by[head + k] for k in _AREA_KEYS])]))
             continue
+        if box and _base(key) in _BOX_KEYS:
+            head = key[:-2]
+            if all(head + k in by for k in _BOX_KEYS):
+                if _base(key) == _BOX_KEYS[0]: cells.append(("box", [by[head + k] for k in _BOX_KEYS]))
+                continue
         if kind in ("float", "int") and is_spin(label_): cells.append(("wheel", prm)); continue
         if is_angle(label_, kind, lo, hi): cells.append(("dial", prm)); continue
         flush(); items.append(("std", prm))
@@ -204,7 +218,7 @@ def _title(text):
 
 def _keydot(panel, e, info, key, keys):
     kd = KeyDot(); kd.setToolTip("Add/remove keyframe for this filter parameter at the playhead")
-    kd.clicked.connect(lambda eid=e["id"], keys=tuple(keys): [panel._toggle_param_key(eid, k) for k in keys])
+    kd.color = fx_colors(panel.app.sel_clip() or {}).get(e["id"]); kd.clicked.connect(lambda eid=e["id"], keys=tuple(keys): [panel._toggle_param_key(eid, k) for k in keys])
     lt_now = max(0.0, float(panel.app.t - (panel.app.sel_clip() or {}).get("start", 0.0))); ks_now = (e.get("keys") or {}).get(key) or []
     kd.setState(any(abs(float(k.get("t", -99)) - lt_now) < 1.0 / 60.0 for k in ks_now), bool(ks_now))
     info.setdefault("keydots", {})[key] = kd; return kd
@@ -230,7 +244,7 @@ def _dial_cell(panel, e, info, prm, shared):
 
     def push(x, key=key):
         b = shared.get("box")
-        if b is not None and key == "rz": b.setRoll(x)
+        if b is not None and _base(key) == "rz": b.setRoll(x)
         panel._edit(eid, key, int(round(x)) if isint else x)
     dial.changed.connect(lambda x: (nf.setValue(x), push(x))); nf.changed.connect(lambda x: (dial.setValue(x), push(x)))
 
@@ -238,9 +252,9 @@ def _dial_cell(panel, e, info, prm, shared):
         if d._last is not None or nf._press is not None or nf.ed.isVisible(): return
         d.setValue(float(x)); nf.setValue(float(x))
         b = shared.get("box")
-        if b is not None and key == "rz": b.setRoll(float(x))
+        if b is not None and _base(key) == "rz": b.setRoll(float(x))
     info["set"][key] = (setter, dflt)
-    if key == "rz": shared["rz_value"] = cur
+    if _base(key) == "rz": shared["rz_value"] = cur
     return box
 
 
@@ -260,15 +274,15 @@ def _wheel_cell(panel, e, info, prm, shared):
 
 
 def _box_cell(panel, e, info, prms, shared):
-    by = {p[0]: p for p in prms}; px, py = by["rx"], by["ry"]; eid = e["id"]
-    rx, ry = float(e["p"].get("rx", px[3])), float(e["p"].get("ry", py[3])); rz = float(e["p"].get("rz", 0.0))
-    spin = lambda: _clip_time(panel) * float(e["p"].get("spin", 0.0))
+    by = {_base(p[0]): p for p in prms}; px, py = by["rx"], by["ry"]; eid = e["id"]; kx, ky = px[0], py[0]; head = kx[:-2]
+    rx, ry = float(e["p"].get(kx, px[3])), float(e["p"].get(ky, py[3])); rz = float(e["p"].get(head + "rz", 0.0))
+    spin = lambda: _clip_time(panel) * float(e["p"].get(head + "spin", 0.0))
     b3 = Box3D(rx, ry, rz, 76, (float(px[3]), float(py[3])), spin); shared["box"] = b3
     nx = _num(rx, px[4], px[5], 0, "\u00b0", 50); ny = _num(ry, py[4], py[5], 0, "\u00b0", 50)
-    box, v = _cell_frame("Tilt X / Turn Y", _keydot(panel, e, info, "rx", ["rx", "ry"])); v.addWidget(b3, 0, Qt.AlignHCenter)
+    box, v = _cell_frame("Tilt X / Turn Y", _keydot(panel, e, info, kx, [kx, ky])); v.addWidget(b3, 0, Qt.AlignHCenter)
     r = QHBoxLayout(); r.setSpacing(2); r.addWidget(nx); r.addWidget(ny); v.addLayout(r)
-    b3.changed.connect(lambda a, b: (nx.setValue(a), ny.setValue(b), panel._edit(eid, "rx", a), panel._edit(eid, "ry", b)))
-    nx.changed.connect(lambda a: (b3.setAngles(rx=a), panel._edit(eid, "rx", a))); ny.changed.connect(lambda b: (b3.setAngles(ry=b), panel._edit(eid, "ry", b)))
+    b3.changed.connect(lambda a, b: (nx.setValue(a), ny.setValue(b), panel._edit(eid, kx, a), panel._edit(eid, ky, b)))
+    nx.changed.connect(lambda a: (b3.setAngles(rx=a), panel._edit(eid, kx, a))); ny.changed.connect(lambda b: (b3.setAngles(ry=b), panel._edit(eid, ky, b)))
 
     def set_rx(x, nx=nx):
         if b3._last is not None or nx._press is not None or nx.ed.isVisible(): return
@@ -277,7 +291,41 @@ def _box_cell(panel, e, info, prms, shared):
     def set_ry(x, ny=ny):
         if b3._last is not None or ny._press is not None or ny.ed.isVisible(): return
         b3.setAngles(ry=float(x)); ny.setValue(float(x))
-    info["set"]["rx"] = (set_rx, px[3]); info["set"]["ry"] = (set_ry, py[3]); return box
+    info["set"][kx] = (set_rx, px[3]); info["set"][ky] = (set_ry, py[3]); return box
+
+
+def _area_cell(panel, e, info, prms, shared):
+    """Drag the area on a small picture; width / height in pixels with keep-ratio (the Area block's own controls)."""
+    from .fx_area import AreaCanvas, SizeFields, DEF_POINTS
+    keys = [p[0] for p in prms]; eid = e["id"]; names = dict(zip(_AREA_KEYS, keys))
+    state = {a: float(e["p"].get(k, p[3])) for a, k, p in zip(_AREA_KEYS, keys, prms)}
+    state.update(shape="rect", points=DEF_POINTS, feather=0.0, invert=False)
+    graph = getattr(panel, "graph", None)                  # the shape is chosen in the effect editor
+    if graph is None:
+        from ..render.fxpack.custom import CUSTOM_REGISTRY
+        graph = (CUSTOM_REGISTRY.get(e["type"]) or {}).get("graph", {})
+    nid = keys[0][1:-3]
+    for n in graph.get("nodes", []):
+        if n.get("type") == "sh_area" and re.sub(r"[^a-zA-Z0-9]", "", str(n.get("id")))[:12] == nid:
+            state.update({k: n["p"][k] for k in ("shape", "points") if k in n.get("p", {})})
+    img = getattr(panel, "area_image", None)
+    if img is None:
+        from .preview_widgets import sample_frame
+        a = sample_frame(panel.app, 400); img = QImage(a.tobytes(), a.shape[1], a.shape[0], a.shape[1] * 4, QImage.Format_ARGB32).copy()
+    proj = getattr(panel.app, "proj", None); dims = (int(getattr(proj, "w", 0) or 1920), int(getattr(proj, "h", 0) or 1080))
+    canvas = AreaCanvas(state, img, 200, False); size = SizeFields(canvas, dims)
+    box, v = _cell_frame("Area", _keydot(panel, e, info, keys[0], keys))
+    v.addWidget(canvas, 0, Qt.AlignHCenter); v.addWidget(size, 0, Qt.AlignHCenter)
+
+    def push(*axes):
+        for a in axes: panel._edit(eid, names[a], round(state[a], 4))
+    canvas.changed.connect(lambda: push("cx", "cy")); size.changed.connect(lambda: push("w", "h"))
+    for a, k, p in zip(_AREA_KEYS, keys, prms):
+        def setter(x, a=a):
+            if canvas._drag: return
+            state[a] = float(x); size.sync(); canvas.update()
+        info["set"][k] = (setter, p[3])
+    return box
 
 
 def build(panel, v, e, info, item):
@@ -285,7 +333,7 @@ def build(panel, v, e, info, item):
     shared = {}; row = QHBoxLayout(); row.setSpacing(8); row.setContentsMargins(0, 2, 0, 2); cells = item[2]; widgets = []
     for cell in sorted(cells, key=lambda c: 0 if c[0] == "box" else 1):       # the box first, so the roll dial can find it
         kind = cell[0]
-        w = _box_cell(panel, e, info, cell[1], shared) if kind == "box" else _wheel_cell(panel, e, info, cell[1], shared) if kind == "wheel" else _dial_cell(panel, e, info, cell[1], shared)
+        w = _area_cell(panel, e, info, cell[1], shared) if kind == "area" else _box_cell(panel, e, info, cell[1], shared) if kind == "box" else _wheel_cell(panel, e, info, cell[1], shared) if kind == "wheel" else _dial_cell(panel, e, info, cell[1], shared)
         widgets.append((cell, w))
     order = {id(c): i for i, c in enumerate(cells)}
     for cell, w in sorted(widgets, key=lambda cw: order[id(cw[0])]): row.addWidget(w)

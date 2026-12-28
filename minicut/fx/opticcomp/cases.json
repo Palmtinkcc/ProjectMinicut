@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"amount": 60, "reverse": false},
+    {"amount": 70, "reverse": true}
+  ]
+}

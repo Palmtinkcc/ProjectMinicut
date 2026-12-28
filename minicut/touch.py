@@ -10,10 +10,11 @@ One finger = the normal left mouse button (press / move / release); two quick ta
 import math
 from PySide6.QtCore import Qt, QObject, QEvent, QPointF, QPoint, QTimer, QElapsedTimer
 from PySide6.QtGui import QMouseEvent, QContextMenuEvent, QEventPoint, QGuiApplication
-from PySide6.QtWidgets import QApplication, QWidget, QAbstractScrollArea
+from PySide6.QtWidgets import QApplication, QWidget, QAbstractScrollArea, QScroller
 
 SLOP = 8.0                  # px the finger may move before it counts as a drag
 LONG_MS = 550               # long press = context menu
+TAP_MS, TAP_PX = 300, 16    # two / three finger tap = undo / redo
 DBL_MS, DBL_PX = 400, 30    # two taps this close in time / place = double click
 _TOUCH = (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel)
 
@@ -73,6 +74,8 @@ class TouchFilter(QObject):
             if isinstance(obj, QWidget) and getattr(obj, "touch_ok", False):
                 obj.setAttribute(Qt.WA_AcceptTouchEvents, True)
                 if isinstance(obj, QAbstractScrollArea): obj.viewport().setAttribute(Qt.WA_AcceptTouchEvents, True)
+            elif isinstance(obj, QAbstractScrollArea):          # lists and panels: swipe with one finger to scroll (with momentum)
+                QScroller.grabGesture(obj.viewport(), QScroller.TouchGesture)
             return False
         if t not in _TOUCH or not isinstance(obj, QWidget): return False
         owner = self._owner(obj)
@@ -86,9 +89,12 @@ class TouchFilter(QObject):
             if s and s.get("timer"): s["timer"].stop()
             s = self.st[key] = {"pts": {}, "down": False, "began": False, "moved": False, "long": False, "gesture": False, "p0": QPointF(), "last": QPointF(), "d": 1.0, "c": QPointF(), "timer": None}
         for p in ev.points():
+            start = s.setdefault("start", {}).setdefault(p.id(), QPointF(p.position()))
+            if math.hypot(p.position().x() - start.x(), p.position().y() - start.y()) > TAP_PX: s["slid"] = True
             if t == QEvent.TouchCancel or p.state() == QEventPoint.State.Released: s["pts"].pop(p.id(), None)
             else: s["pts"][p.id()] = QPointF(p.position())
-        n = len(s["pts"])
+        n = len(s["pts"]); s.setdefault("t0", self.clock.elapsed()); s["most"] = max(s.get("most", 0), len(s["start"]))
+        if n == 0 and t != QEvent.TouchCancel: self._multi_tap(owner, s)
 
         if s["gesture"]:                                             # two (or more) fingers: zoom + pan; stays so until every finger is up
             if n >= 2: self._gesture(obj, owner, s, False)
@@ -120,6 +126,12 @@ class TouchFilter(QObject):
         if s["timer"]: s["timer"].stop()
         if s["down"] and not s["long"]: self._release(obj, s)
         self._end(key, s)
+
+    def _multi_tap(self, owner, s):
+        """A quick tap with two fingers = undo, with three = redo (on the timeline and the preview)."""
+        if s.get("slid") or s["most"] not in (2, 3) or self.clock.elapsed() - s["t0"] > TAP_MS: return
+        action = getattr(getattr(owner, "app", None), "do_undo" if s["most"] == 2 else "do_redo", None)
+        if type(owner).__name__ in ("Timeline", "Viewport") and action: QTimer.singleShot(0, action)
 
     def _end(self, key, s):
         if s.get("timer"): s["timer"].stop()

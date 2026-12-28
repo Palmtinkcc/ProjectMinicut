@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"shape": "square", "size": 24, "gap": 50},
+    {"shape": "hex", "size": 30, "gap": 0}
+  ]
+}

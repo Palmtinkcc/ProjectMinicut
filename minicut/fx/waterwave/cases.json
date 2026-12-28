@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {},
+    {"ax": 16, "ay": 12, "length": 30, "shade": 80, "speed": 1.4},
+    {"ax": 0, "ay": 0, "shade": 0}
+  ]
+}

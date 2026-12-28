@@ -10,7 +10,7 @@ from PySide6.QtCore import (Qt, QObject, Signal, QTimer, QElapsedTimer, QPoint, 
     QUrl, QMimeData, QThread, QThreadPool, QRunnable, QPropertyAnimation, QVariantAnimation, QEasingCurve,
     QParallelAnimationGroup, QEvent, QBuffer, QByteArray, QIODevice)
 from PySide6.QtGui import (QColor, QPainter, QPen, QBrush, QFont, QFontMetrics, QImage, QPixmap, QIcon,
-    QPainterPath, QPainterPathStroker, QPolygonF, QKeySequence, QAction, QDrag, QCursor, QLinearGradient)
+    QPainterPath, QPainterPathStroker, QPolygonF, QKeySequence, QAction, QDrag, QCursor, QLinearGradient, QTransform, QRadialGradient)
 from PySide6.QtWidgets import *
 try:
     from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
